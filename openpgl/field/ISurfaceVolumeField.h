@@ -59,5 +59,24 @@ struct ISurfaceVolumeField
     virtual FieldStatistics* getSurfaceStatistics() const = 0;
 
     virtual FieldStatistics* getVolumeStatistics() const = 0;
+
+    /// @brief Size in bytes of the on-device wire-format snapshot for this
+    /// field. Returns 0 if the field's directional distribution is not yet
+    /// supported on the device (currently: DQT). See
+    /// `include/openpgl/device_format/pgl_device_format.h` for the byte
+    /// layout.
+    virtual size_t deviceSnapshotSize() const { return 0; }
+
+    /// @brief Write the on-device wire-format snapshot for this field into
+    /// `buffer`. Returns the number of bytes written, or 0 if (a) the field
+    /// is not supported on the device, (b) the buffer is null, or (c) the
+    /// buffer is too small (in which case the caller should query
+    /// `deviceSnapshotSize` first and retry).
+    virtual size_t deviceSnapshotWrite(void* buffer, size_t bufferSize) const
+    {
+        (void)buffer;
+        (void)bufferSize;
+        return 0;
+    }
 };
 }

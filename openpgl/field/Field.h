@@ -321,6 +321,29 @@ public:
         return m_initialized;
     }
 
+    /// @brief Returns the kd-tree this field's spatial subdivision is built on.
+    /// Exposed for the device-snapshot writer, which walks the tree
+    /// node-by-node to flatten it to the on-device wire format.
+    const SpatialStructure& getSpatialStructure() const
+    {
+        return m_spatialSubdiv;
+    }
+
+    /// @brief Returns the per-leaf region container (PAVMM mixtures + ranges).
+    /// Exposed for the same reason as `getSpatialStructure`.
+    const RegionStorageContainerType& getRegionStorage() const
+    {
+        return m_regionStorageContainer;
+    }
+
+    /// @brief True if the field has at least one sample but `Update()` hasn't
+    /// run yet (and so no mixtures exist). Different from `isInitialized()`,
+    /// which only flips to true once `fitRegions` finishes.
+    bool isSurfaceField() const
+    {
+        return m_isSurface;
+    }
+
 private:
 
     void estimateSceneBounds(const SampleContainerInternal& samples)

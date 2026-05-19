@@ -61,6 +61,24 @@ struct Field
     bool Store(const std::string& fieldFileName) const;
 
     /**
+     * @brief Returns the size (in bytes) of an on-device wire-format
+     * snapshot of this field, or 0 if this field's directional distribution
+     * is not supported by the device backend.
+     *
+     * See `openpgl/device_format/pgl_device_format.h` for the byte layout.
+     */
+    size_t DeviceSnapshotSize() const;
+
+    /**
+     * @brief Writes an on-device wire-format snapshot of this field into the
+     * caller-provided buffer. Returns the number of bytes written, or 0 on
+     * error (null buffer, undersized buffer, unsupported field type).
+     *
+     * Call @ref DeviceSnapshotSize first to size the buffer.
+     */
+    size_t DeviceSnapshotWrite(void* buffer, size_t bufferSize) const;
+
+    /**
      * @brief Sets the bounding box of the scenes.
      *
      * Sets the bounding box of the scene. This bounding box is used as
@@ -165,6 +183,18 @@ OPENPGL_INLINE bool Field::Store(const std::string& fieldFileName) const
 {
     OPENPGL_ASSERT(m_fieldHandle);
     return pglFieldStoreToFile(m_fieldHandle, fieldFileName.c_str());
+}
+
+OPENPGL_INLINE size_t Field::DeviceSnapshotSize() const
+{
+    OPENPGL_ASSERT(m_fieldHandle);
+    return pglFieldDeviceSnapshotSize(m_fieldHandle);
+}
+
+OPENPGL_INLINE size_t Field::DeviceSnapshotWrite(void* buffer, size_t bufferSize) const
+{
+    OPENPGL_ASSERT(m_fieldHandle);
+    return pglFieldDeviceSnapshotWrite(m_fieldHandle, buffer, bufferSize);
 }
 
 OPENPGL_INLINE size_t Field::GetIteration() const

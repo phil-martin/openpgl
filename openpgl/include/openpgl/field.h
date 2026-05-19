@@ -69,6 +69,19 @@ OPENPGL_CORE_INTERFACE PGLFieldStatistics pglFieldGetSurfaceStatistics(PGLField 
 
 OPENPGL_CORE_INTERFACE PGLFieldStatistics pglFieldGetVolumeStatistics(PGLField field);
 
+/* Device-snapshot API. See `openpgl/device_format/pgl_device_format.h` for
+ * the byte layout of the snapshot. */
+
+/// Returns the number of bytes required to hold a device snapshot of this
+/// field, or 0 if the field's directional distribution is not supported by
+/// the device backend (currently DQT is unsupported).
+OPENPGL_CORE_INTERFACE size_t pglFieldDeviceSnapshotSize(PGLField field);
+
+/// Writes a device snapshot of this field into `buffer`. Returns the number
+/// of bytes written, or 0 on error (null buffer, undersized buffer,
+/// unsupported field type).
+OPENPGL_CORE_INTERFACE size_t pglFieldDeviceSnapshotWrite(PGLField field, void* buffer, size_t bufferSize);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

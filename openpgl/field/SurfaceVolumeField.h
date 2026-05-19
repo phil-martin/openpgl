@@ -6,6 +6,8 @@
 #include "ISurfaceVolumeField.h"
 #include "Field.h"
 #include "FieldStatistics.h"
+#include "../api/DeviceSnapshot.h"
+#include "../directional/vmm/ParallaxAwareVonMisesFisherMixture.h"
 
 #define FIELD_FILE_HEADER_STRING "OPENPGL_" OPENPGL_VERSION_STRING "_FIELD"
 
@@ -236,7 +238,54 @@ public:
         FieldStatistics* stats =  m_volumeField.getStatistics();
         return stats;
     }
-    
+
+    size_t deviceSnapshotSize() const override
+    {
+        return deviceSnapshotSizeImpl(SnapshotDispatch<DirectionalDistribution>{});
+    }
+
+    size_t deviceSnapshotWrite(void* buffer, size_t bufferSize) const override
+    {
+        return deviceSnapshotWriteImpl(
+            SnapshotDispatch<DirectionalDistribution>{}, buffer, bufferSize);
+    }
+
+private:
+    /* Compile-time dispatch tag for the snapshot writers. Specialise for
+     * the PAVMM mixture type (covers both parallax-aware VMM and plain
+     * VMM, since both are the same template); fall through to the empty
+     * default for DQT and any future directional distribution. */
+    template <typename TDist>
+    struct SnapshotDispatch {};
+
+    template <typename TDist>
+    size_t deviceSnapshotSizeImpl(SnapshotDispatch<TDist>) const
+    {
+        return 0;
+    }
+    template <typename TDist>
+    size_t deviceSnapshotWriteImpl(SnapshotDispatch<TDist>,
+                                   void*, size_t) const
+    {
+        return 0;
+    }
+
+    template <int V, int M, bool P>
+    size_t deviceSnapshotSizeImpl(
+        SnapshotDispatch<openpgl::ParallaxAwareVonMisesFisherMixture<V, M, P>>) const
+    {
+        return openpgl::device_snapshot::snapshotSize(
+            m_surfaceField, m_volumeField);
+    }
+    template <int V, int M, bool P>
+    size_t deviceSnapshotWriteImpl(
+        SnapshotDispatch<openpgl::ParallaxAwareVonMisesFisherMixture<V, M, P>>,
+        void* buffer, size_t bufferSize) const
+    {
+        return openpgl::device_snapshot::writeSnapshot<FieldType, P>(
+            m_surfaceField, m_volumeField, buffer, bufferSize);
+    }
+
 private:
     size_t m_iteration {0};
     size_t m_totalSPP  {0};
