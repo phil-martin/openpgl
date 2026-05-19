@@ -248,10 +248,23 @@ public:
         os.write(reinterpret_cast<const char*>(&m_sceneBounds), sizeof(m_sceneBounds));
         os.write(reinterpret_cast<const char*>(&m_initialized), sizeof(m_initialized));
 
-        os.write(reinterpret_cast<const char*>(&m_timeLastUpdate), sizeof(m_timeLastUpdate));
-        os.write(reinterpret_cast<const char*>(&m_timeLastUpdateCopySamples), sizeof(m_timeLastUpdateCopySamples));
-        os.write(reinterpret_cast<const char*>(&m_timeLastUpdateSpatialStructureUpdate), sizeof(m_timeLastUpdateSpatialStructureUpdate));
-        os.write(reinterpret_cast<const char*>(&m_timeLastUpdateDirectionalDistriubtionUpdate), sizeof(m_timeLastUpdateDirectionalDistriubtionUpdate));
+        /* The four timing fields are wall-clock measurements collected
+         * during the last Update() call (CopySamples /
+         * SpatialStructureUpdate / DirectionalDistribUpdate / total).
+         * They're diagnostic/telemetry only — operator== ignores them
+         * and the field's algorithmic behavior doesn't depend on them
+         * — but writing the live values makes Field::Store output
+         * vary across runs for byte-identical inputs. Write zeros
+         * instead so saved fields are reproducible and snapshots can
+         * be content-hashed cheaply. Field-state preservation is
+         * unchanged: the loaded field reports 0 for these timings
+         * (matches behavior of a freshly-constructed but-not-yet-
+         * Updated Field). */
+        const float zero_timing = 0.0f;
+        os.write(reinterpret_cast<const char*>(&zero_timing), sizeof(m_timeLastUpdate));
+        os.write(reinterpret_cast<const char*>(&zero_timing), sizeof(m_timeLastUpdateCopySamples));
+        os.write(reinterpret_cast<const char*>(&zero_timing), sizeof(m_timeLastUpdateSpatialStructureUpdate));
+        os.write(reinterpret_cast<const char*>(&zero_timing), sizeof(m_timeLastUpdateDirectionalDistriubtionUpdate));
 
         m_distributionFactorySettings.serialize(os);
         m_spatialSubdivBuilderSettings.serialize(os);
