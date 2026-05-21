@@ -47,12 +47,27 @@ struct FieldConfig
     void SetSpatialStructureArgMaxDepth(const size_t maxDepth);
 
     /**
-     * @brief For debugging and benchmarking the update of the spatial structure this function can disable 
+     * @brief For debugging and benchmarking the update of the spatial structure this function can disable
      * the training of the directional distribution during the update iterations.
-     * 
+     *
      * @param fitRegions If the directional distributions should be trained during an update iteration.
      */
     void SetDebugArgFitRegions(const bool fitRegions);
+
+    /**
+     * @brief Enables / disables the Adaptive-Split-and-Merge driver for
+     * the (PA)VMM directional distribution. Default ON.
+     *
+     * Useful for device-trainer parity testing: with ASMF off, the
+     * per-leaf training is just `WeightedEMFactory::updateMixture`,
+     * which the device-side `em_update_mixture` ports verbatim. With
+     * ASMF on, the CPU side also runs chi-square split / KL merge of
+     * mixture lobes (a separate machine not yet ported to device).
+     *
+     * Only the VMM and PAVMM directional types react to this flag —
+     * other types ignore it.
+     */
+    void SetUseSplitAndMerge(const bool useSplitAndMerge);
 
     friend struct openpgl::cpp::Field;
     private:
@@ -69,6 +84,15 @@ OPENPGL_INLINE void FieldConfig::SetDebugArgFitRegions(const bool fitRegions){
 
 OPENPGL_INLINE void FieldConfig::SetSpatialStructureArgMaxDepth(const size_t maxDepth){
     reinterpret_cast<PGLKDTreeArguments *>(m_args.spatialSturctureArguments)->maxDepth = maxDepth;
+}
+
+OPENPGL_INLINE void FieldConfig::SetUseSplitAndMerge(const bool useSplitAndMerge){
+    /* Only meaningful for the (PA)VMM directional types; benign no-op for
+     * others since the directionalDistributionArguments pointer is still
+     * a PGLVMMFactoryArguments instance even when the spatial config
+     * picks a different distribution type — pglFieldArgumentsSetDefaults
+     * allocates the PGLVMMFactoryArguments unconditionally. */
+    reinterpret_cast<PGLVMMFactoryArguments *>(m_args.directionalDistributionArguments)->useSplitAndMerge = useSplitAndMerge;
 }
 
 } // cpp
