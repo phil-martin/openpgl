@@ -26,6 +26,7 @@
 #include "../device_format/pgl_device_format.h"
 #include "../device_query/pgl_device_attrs.h"
 #include "../device_query/pgl_device_query_math.h"
+#include "pgl_device_chi_square.h"  /* for ChiSquareStats + lobe-stats helpers */
 #include "pgl_device_em.h"
 
 #include <math.h>
@@ -270,6 +271,399 @@ OPENPGL_DEVICE_INLINE float calculate_merge_cost(const EmMixture* M,
                                 M->lobes[i].weight, M->lobes[i].mean_cosine,
                                 mean_j, M->lobes[j].kappa, M->lobes[j].normalization,
                                 M->lobes[j].weight, M->lobes[j].mean_cosine);
+}
+
+/* ---------------------------------------------------------------------- */
+/* merge_components_* helpers                                             */
+/* ---------------------------------------------------------------------- */
+
+/**
+ * Combine mixture lobes `idx0` and `idx1` into one at `idx0`, then
+ * swap-with-last `idx1` (so the live mixture stays packed) and
+ * decrement `num_components`. Mirrors CPU
+ * `ParallaxAwareVonMisesFisherMixture::mergeComponents`. Caller is
+ * expected to call this BEFORE `merge_components_em_stats` and
+ * `merge_components_chi_square_stats`, since they read the new
+ * mean direction + weight from the post-merge mixture.
+ *
+ * Returns the new merged-lobe info (weightK, meanDirectionK) so the
+ * chi-square merger driver can hand them to the splitStats updater.
+ */
+struct MergedLobeInfo
+{
+    float weight_i;          /* pre-merge weight of i */
+    float weight_j;          /* pre-merge weight of j */
+    vec3f mean_dir_i;        /* pre-merge mean of i */
+    vec3f mean_dir_j;        /* pre-merge mean of j */
+    float weight_k;          /* post-merge weight (== w_i + w_j) */
+    vec3f mean_dir_k;        /* post-merge mean direction */
+};
+
+OPENPGL_DEVICE_INLINE MergedLobeInfo merge_components_mixture(
+    EmMixture* M, uint32_t idx0, uint32_t idx1)
+{
+    MergedLobeInfo info{};
+    info.weight_i = M->lobes[idx0].weight;
+    info.weight_j = M->lobes[idx1].weight;
+    info.mean_dir_i = make_vec3f(M->lobes[idx0].mean_direction[0],
+                                 M->lobes[idx0].mean_direction[1],
+                                 M->lobes[idx0].mean_direction[2]);
+    info.mean_dir_j = make_vec3f(M->lobes[idx1].mean_direction[0],
+                                 M->lobes[idx1].mean_direction[1],
+                                 M->lobes[idx1].mean_direction[2]);
+    if (idx0 == idx1) {
+        info.weight_k = info.weight_i;
+        info.mean_dir_k = info.mean_dir_i;
+        return info;
+    }
+
+    const float mc_i = M->lobes[idx0].mean_cosine;
+    const float mc_j = M->lobes[idx1].mean_cosine;
+    const float w_k = info.weight_i + info.weight_j;
+    float mean_x = info.weight_i * mc_i * info.mean_dir_i.x +
+                   info.weight_j * mc_j * info.mean_dir_j.x;
+    float mean_y = info.weight_i * mc_i * info.mean_dir_i.y +
+                   info.weight_j * mc_j * info.mean_dir_j.y;
+    float mean_z = info.weight_i * mc_i * info.mean_dir_i.z +
+                   info.weight_j * mc_j * info.mean_dir_j.z;
+    mean_x /= w_k;
+    mean_y /= w_k;
+    mean_z /= w_k;
+    float mc_k_sq = mean_x * mean_x + mean_y * mean_y + mean_z * mean_z;
+    float kappa_k = 0.f;
+    float mc_k = 0.f;
+    float norm_k = PGL_DEVICE_ONE_OVER_FOUR_PI;
+    float emk_k = 1.f;
+    if (mc_k_sq > 0.f) {
+        mc_k = sqrtf(mc_k_sq);
+        kappa_k = em_mean_cosine_to_kappa(mc_k);
+        if (kappa_k < 1e-3f) kappa_k = 0.f;
+        emk_k = expf(-2.f * kappa_k);
+        norm_k = kappa_k / (PGL_DEVICE_TWO_PI * (1.f - emk_k));
+        mean_x /= mc_k;
+        mean_y /= mc_k;
+        mean_z /= mc_k;
+    }
+    else {
+        /* Collinear-opposite pair → keep the original idx0's mean. */
+        mean_x = info.mean_dir_i.x;
+        mean_y = info.mean_dir_i.y;
+        mean_z = info.mean_dir_i.z;
+    }
+
+    M->lobes[idx0].weight = w_k;
+    M->lobes[idx0].kappa = kappa_k;
+    M->lobes[idx0].mean_cosine = mc_k;
+    M->lobes[idx0].normalization = norm_k;
+    M->lobes[idx0].e_minus_2_kappa = emk_k;
+    M->lobes[idx0].mean_direction[0] = mean_x;
+    M->lobes[idx0].mean_direction[1] = mean_y;
+    M->lobes[idx0].mean_direction[2] = mean_z;
+
+    info.weight_k = w_k;
+    info.mean_dir_k = make_vec3f(mean_x, mean_y, mean_z);
+
+    /* Swap-with-last for idx1, then decrement num_components. */
+    const uint32_t last = M->num_components - 1u;
+    if (idx1 != last) {
+        M->lobes[idx1] = M->lobes[last];
+    }
+    /* Clear the now-unused last slot (sentinel-safe). */
+    M->lobes[last].weight = 0.f;
+    M->lobes[last].kappa = 0.f;
+    M->lobes[last].mean_direction[0] = 0.f;
+    M->lobes[last].mean_direction[1] = 0.f;
+    M->lobes[last].mean_direction[2] = 1.f;
+    M->lobes[last].normalization = PGL_DEVICE_ONE_OVER_FOUR_PI;
+    M->lobes[last].e_minus_2_kappa = 1.f;
+    M->lobes[last].mean_cosine = 0.f;
+
+    M->num_components = last;
+    return info;
+}
+
+/**
+ * Combine the EM sufficient stats for the same lobe pair after a
+ * mixture merge. Mirrors CPU
+ * `SufficientStatistics::mergeComponentStats(idx0, idx1)`:
+ *   - Add idx1's accumulators into idx0.
+ *   - Copy last slot's stats into idx1.
+ *   - Zero last slot.
+ *   - num_components--.
+ *
+ * Caller passes `num_components_before_merge` so we know which slot is
+ * "last" (since this happens AFTER `merge_components_mixture` already
+ * decremented its own counter on `M`).
+ */
+OPENPGL_DEVICE_INLINE void merge_components_em_stats(
+    EmStats* S, uint32_t idx0, uint32_t idx1, uint32_t num_components_before)
+{
+    if (idx0 == idx1) return;
+    const uint32_t last = num_components_before - 1u;
+
+    /* Add idx1 into idx0. */
+    S->lobes[idx0].sum_dir[0]  += S->lobes[idx1].sum_dir[0];
+    S->lobes[idx0].sum_dir[1]  += S->lobes[idx1].sum_dir[1];
+    S->lobes[idx0].sum_dir[2]  += S->lobes[idx1].sum_dir[2];
+    S->lobes[idx0].sum_weight  += S->lobes[idx1].sum_weight;
+
+    /* Copy last → idx1. */
+    if (idx1 != last) {
+        S->lobes[idx1] = S->lobes[last];
+    }
+
+    /* Clear last. */
+    S->lobes[last].sum_dir[0] = 0.f;
+    S->lobes[last].sum_dir[1] = 0.f;
+    S->lobes[last].sum_dir[2] = 0.f;
+    S->lobes[last].sum_weight = 0.f;
+
+    S->num_components = last;
+}
+
+/**
+ * Combine chi-square accumulators for the same lobe pair. Mirrors
+ * CPU `ComponentSplitStatistics::mergeComponentStats(idxI, idxJ,
+ * weightI, meanDirectionI, weightJ, meanDirectionJ, weightK,
+ * meanDirectionK)`. Uses the OPENPGL_ZERO_MEAN branch (the CPU
+ * default — see the `#define` at the top of
+ * VMMChiSquareComponentSplitter.h).
+ *
+ * Algorithm:
+ *   - Take pre-merge means in 3D, project into the merged lobe's
+ *     local tangent-plane frame via Map3DTo2D ∘ inv(frame(K)).
+ *   - Combine per-axis covariance using the parallel-axis-theorem-like
+ *     formula:
+ *       cov_K = (w_i * cov_i + w_i * mean_i_2D outer + w_j * cov_j +
+ *                w_j * mean_j_2D outer) / w_K
+ *     (no `- mean_K outer` term because mean_K = 0 in ZERO_MEAN).
+ *     sample_cov_K = cov_K * sum_weights_K.
+ *   - num_samples_K = (w_i * num_samples_i + w_j * num_samples_j) / w_K
+ *     chi_square_K  = chi_i + chi_j
+ *     sum_assigned_K = sum_assigned_i + sum_assigned_j
+ *     sum_weights_K  = sum_weights_i + sum_weights_j
+ *   - Write merged record at idxI; copy-then-clear last → idxJ;
+ *     decrement num_components.
+ */
+OPENPGL_DEVICE_INLINE void merge_components_chi_square_stats(
+    ChiSquareStats* stats,
+    uint32_t idxI, uint32_t idxJ,
+    float weight_i, vec3f mean_i,
+    float weight_j, vec3f mean_j,
+    float weight_k, vec3f mean_k)
+{
+    if (idxI == idxJ) return;
+    const uint32_t last = stats->num_components - 1u;
+
+    /* Project the pre-merge mean directions into the merged frame. */
+    vec3f kdx, kdy, kdz;
+    make_frame(mean_k, &kdx, &kdy, &kdz);
+    /* inv(frame) * v = (dot(dx, v), dot(dy, v), dot(dz, v)). Then
+     * Map3DTo2D (logmap) → 2D. */
+    const float idot_i_dx = kdx.x * mean_i.x + kdx.y * mean_i.y + kdx.z * mean_i.z;
+    const float idot_i_dy = kdy.x * mean_i.x + kdy.y * mean_i.y + kdy.z * mean_i.z;
+    const float idot_i_dz = kdz.x * mean_i.x + kdz.y * mean_i.y + kdz.z * mean_i.z;
+    const float idot_j_dx = kdx.x * mean_j.x + kdx.y * mean_j.y + kdx.z * mean_j.z;
+    const float idot_j_dy = kdy.x * mean_j.x + kdy.y * mean_j.y + kdy.z * mean_j.z;
+    const float idot_j_dz = kdz.x * mean_j.x + kdz.y * mean_j.y + kdz.z * mean_j.z;
+
+    /* Map3DTo2D (logmap, OPENPGL_USE_LOGMAP branch which the CPU header
+     * forces on with `#define OPENPGL_USE_LOGMAP`):
+     *   α = acos(z); inv_sinc = α / sin(α);
+     *   (out_x, out_y) = (x, y) * inv_sinc   if α > 0; (0, 0) otherwise. */
+    auto map3to2 = [](float x, float y, float z) -> vec2f {
+        /* Clamp z to [-1, 1] to be safe — acos is undefined past that. */
+        if (z > 1.f) z = 1.f;
+        else if (z < -1.f) z = -1.f;
+        const float alpha = acosf(z);
+        if (alpha > 0.f) {
+            const float s = sinf(alpha);
+            if (s > 0.f) {
+                const float inv_sinc = alpha / s;
+                return make_vec2f(x * inv_sinc, y * inv_sinc);
+            }
+        }
+        return make_vec2f(0.f, 0.f);
+    };
+
+    const vec2f md_i_to_k = map3to2(idot_i_dx, idot_i_dy, idot_i_dz);
+    const vec2f md_j_to_k = map3to2(idot_j_dx, idot_j_dy, idot_j_dz);
+
+    const float inv_wk = (weight_k > 0.f) ? (1.f / weight_k) : 1.f;
+    const float sw_i = stats->lobes[idxI].sum_weights;
+    const float sw_j = stats->lobes[idxJ].sum_weights;
+    const float sw_k = sw_i + sw_j;
+
+    /* Per-side covariance (cov = sample_cov / sum_weights). */
+    vec3f cov_i = make_vec3f(0.f, 0.f, 0.f);
+    if (sw_i > 0.f) {
+        const float inv = 1.f / sw_i;
+        cov_i = make_vec3f(stats->lobes[idxI].split_covariance[0] * inv,
+                           stats->lobes[idxI].split_covariance[1] * inv,
+                           stats->lobes[idxI].split_covariance[2] * inv);
+    }
+    vec3f cov_j = make_vec3f(0.f, 0.f, 0.f);
+    if (sw_j > 0.f) {
+        const float inv = 1.f / sw_j;
+        cov_j = make_vec3f(stats->lobes[idxJ].split_covariance[0] * inv,
+                           stats->lobes[idxJ].split_covariance[1] * inv,
+                           stats->lobes[idxJ].split_covariance[2] * inv);
+    }
+
+    /* "Outer products" (per CPU): mean_ii = (x², y², xy). */
+    const vec3f mean_ii = make_vec3f(md_i_to_k.x * md_i_to_k.x,
+                                     md_i_to_k.y * md_i_to_k.y,
+                                     md_i_to_k.x * md_i_to_k.y);
+    const vec3f mean_jj = make_vec3f(md_j_to_k.x * md_j_to_k.x,
+                                     md_j_to_k.y * md_j_to_k.y,
+                                     md_j_to_k.x * md_j_to_k.y);
+
+    vec3f cov_k = make_vec3f(weight_i * cov_i.x + weight_i * mean_ii.x +
+                                 weight_j * cov_j.x + weight_j * mean_jj.x,
+                             weight_i * cov_i.y + weight_i * mean_ii.y +
+                                 weight_j * cov_j.y + weight_j * mean_jj.y,
+                             weight_i * cov_i.z + weight_i * mean_ii.z +
+                                 weight_j * cov_j.z + weight_j * mean_jj.z);
+    cov_k.x *= inv_wk;
+    cov_k.y *= inv_wk;
+    cov_k.z *= inv_wk;
+    /* OPENPGL_ZERO_MEAN: no `- mean_K outer` term. */
+    const vec3f sample_cov_k = make_vec3f(cov_k.x * sw_k, cov_k.y * sw_k, cov_k.z * sw_k);
+
+    const float sum_assigned_k = stats->lobes[idxI].sum_assigned_samples +
+                                 stats->lobes[idxJ].sum_assigned_samples;
+    const float num_samples_k = inv_wk * (weight_i * stats->lobes[idxI].num_samples +
+                                          weight_j * stats->lobes[idxJ].num_samples);
+    const float chi_k = stats->lobes[idxI].chi_square_est +
+                        stats->lobes[idxJ].chi_square_est;
+
+    /* Write merged record at idxI. */
+    stats->lobes[idxI].split_mean[0] = 0.f;  /* OPENPGL_ZERO_MEAN */
+    stats->lobes[idxI].split_mean[1] = 0.f;
+    stats->lobes[idxI].split_covariance[0] = sample_cov_k.x;
+    stats->lobes[idxI].split_covariance[1] = sample_cov_k.y;
+    stats->lobes[idxI].split_covariance[2] = sample_cov_k.z;
+    stats->lobes[idxI].sum_weights = sw_k;
+    stats->lobes[idxI].num_samples = num_samples_k;
+    stats->lobes[idxI].sum_assigned_samples = sum_assigned_k;
+    stats->lobes[idxI].chi_square_est = chi_k;
+
+    /* Swap last → idxJ. */
+    if (idxJ != last) {
+        stats->lobes[idxJ] = stats->lobes[last];
+    }
+    /* Clear last. */
+    ChiSquareLobeStats& L = stats->lobes[last];
+    L.chi_square_est = 0.f;
+    L.split_mean[0] = 0.f;
+    L.split_mean[1] = 0.f;
+    L.split_covariance[0] = 0.f;
+    L.split_covariance[1] = 0.f;
+    L.split_covariance[2] = 0.f;
+    L.num_samples = 0.f;
+    L.sum_weights = 0.f;
+    L.sum_assigned_samples = 0.f;
+
+    stats->num_components = last;
+}
+
+/* ---------------------------------------------------------------------- */
+/* ThresholdedMergeNext / PerformMerging                                  */
+/* ---------------------------------------------------------------------- */
+
+/**
+ * Scan every lobe pair, find the one with lowest merge cost below
+ * `merging_threshold`, merge it. Mirrors CPU
+ * `ThresholdedMergeNext(vmm, threshold, mergeCost, suffStats, splitStats)`.
+ *
+ * The CPU code also requires both lobes to have num_samples > 0 in
+ * the split stats. We mirror that gate.
+ *
+ * Returns true if a merge happened (and updates *out_merge_cost);
+ * false if no eligible pair was found.
+ */
+OPENPGL_DEVICE_INLINE bool chi_square_thresholded_merge_next(
+    EmMixture* M,
+    EmStats* S,
+    ChiSquareStats* stats,
+    float merging_threshold,
+    float* out_merge_cost)
+{
+    const uint32_t K = M->num_components;
+    if (K < 2u) return false;
+
+    uint32_t cand_i = 0u, cand_j = 0u;
+    float min_cost = 3.402823466e+38f;  /* FLT_MAX */
+    bool found = false;
+
+    for (uint32_t i = 0; i + 1u < K; ++i) {
+        if (stats->lobes[i].num_samples <= 0.f) continue;
+        for (uint32_t j = i + 1u; j < K; ++j) {
+            if (stats->lobes[j].num_samples <= 0.f) continue;
+            const float cost = calculate_merge_cost(M, i, j);
+            if (cost < merging_threshold && cost < min_cost) {
+                cand_i = i;
+                cand_j = j;
+                min_cost = cost;
+                found = true;
+            }
+        }
+    }
+
+    if (!found) return false;
+
+    /* Take a snapshot of pre-merge num_components — both the EM and
+     * chi-square mergers need it to compute "last" before the mixture
+     * merge has shrunk M->num_components. */
+    const uint32_t before = K;
+
+    /* 1. Merge the mixture and capture the new merged mean direction +
+     *    weight. */
+    const MergedLobeInfo info = merge_components_mixture(M, cand_i, cand_j);
+
+    /* 2. Merge the EM sufficient stats (no per-lobe extras needed). */
+    if (S) merge_components_em_stats(S, cand_i, cand_j, before);
+
+    /* 3. Merge the chi-square stats using the pre-merge weights +
+     *    means + post-merge merged weight/direction. */
+    merge_components_chi_square_stats(stats, cand_i, cand_j,
+                                      info.weight_i, info.mean_dir_i,
+                                      info.weight_j, info.mean_dir_j,
+                                      info.weight_k, info.mean_dir_k);
+
+    if (out_merge_cost) *out_merge_cost = min_cost;
+    return true;
+}
+
+/**
+ * Repeatedly call `chi_square_thresholded_merge_next` until no eligible
+ * pair is left or the mixture is at its floor. Mirrors CPU
+ * `PerformMerging`. Returns the number of merges performed.
+ *
+ * `min_components` is the floor — once `num_components <= min_components`
+ * the loop exits even if more cost-eligible pairs remain. CPU's
+ * default uses `VMM::VectorSize` (4 for the Cycles `PGL_DEVICE_TYPE_CPU_4`
+ * instantiation) to keep the SIMD layout fully populated; the device
+ * doesn't have that SIMD-padding constraint but for parity testing it
+ * helps to mirror CPU. Pass 1 if the caller wants merging-to-one
+ * allowed.
+ */
+OPENPGL_DEVICE_INLINE uint32_t chi_square_perform_merging(
+    EmMixture* M,
+    EmStats* S,
+    ChiSquareStats* stats,
+    float merging_threshold,
+    uint32_t min_components = 1u)
+{
+    uint32_t merges = 0u;
+    while (M->num_components > min_components) {
+        float cost = 0.f;
+        const bool merged = chi_square_thresholded_merge_next(
+            M, S, stats, merging_threshold, &cost);
+        if (!merged) break;
+        ++merges;
+    }
+    return merges;
 }
 
 }  // namespace train
