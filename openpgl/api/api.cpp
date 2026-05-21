@@ -248,6 +248,15 @@ extern "C" OPENPGL_DLLEXPORT  void pglFieldUpdateVolume(PGLField field, PGLSampl
 }
 OPENPGL_CATCH_END_VOID
 
+extern "C" OPENPGL_DLLEXPORT void pglFieldUpdateSpatialOnly(PGLField field, PGLSampleStorage sampleStorage)OPENPGL_CATCH_BEGIN
+{
+    auto *gField = (IGuidingField *)field;
+    auto *gSampleStorage = (openpgl::SampleDataStorage *)sampleStorage;
+    gField->updateFieldSpatialOnly(gSampleStorage->m_surfaceContainer,
+                                   gSampleStorage->m_volumeContainer);
+}
+OPENPGL_CATCH_END_VOID
+
 
 extern "C" OPENPGL_DLLEXPORT  void pglFieldReset(PGLField field)OPENPGL_CATCH_BEGIN
 {

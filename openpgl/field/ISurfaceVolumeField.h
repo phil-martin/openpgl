@@ -38,6 +38,13 @@ struct ISurfaceVolumeField
 
     virtual void updateFieldVolume(SampleContainer& samplesVolume) = 0;
 
+    /// @brief Spatial-only variant of updateField — runs only the kd-tree
+    /// pass and skips per-leaf directional fitting. Used by the M9.5 device
+    /// trainer: the host updates the kd-tree topology; the device side
+    /// handles the directional update via the snapshot/adopt round-trip.
+    virtual void updateFieldSpatialOnly(SampleContainer& samplesSurface,
+                                        SampleContainer& samplesVolume) = 0;
+
     virtual void resetField() = 0;
 
     virtual PGL_SPATIAL_STRUCTURE_TYPE getSpatialStructureType() const = 0;

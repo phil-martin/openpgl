@@ -144,6 +144,14 @@ struct Field
      */
     void UpdateVolume(const SampleStorage& sampleStorage);
 
+    /**
+     * @brief Like @ref Update, but runs only the kd-tree (spatial)
+     * pass and skips per-leaf EM. Used by the M9.5 device trainer:
+     * host mutates the tree topology before the device handles the
+     * directional update via the snapshot/adopt round-trip.
+     */
+    void UpdateSpatialOnly(const SampleStorage& sampleStorage);
+
     void Reset();
 
     /// Returns the number of performed training iterations.
@@ -262,6 +270,12 @@ OPENPGL_INLINE void Field::Update(const SampleStorage& sampleStorage)
 {
     OPENPGL_ASSERT(m_fieldHandle);
     pglFieldUpdate(m_fieldHandle, sampleStorage.m_sampleStorageHandle);
+}
+
+OPENPGL_INLINE void Field::UpdateSpatialOnly(const SampleStorage& sampleStorage)
+{
+    OPENPGL_ASSERT(m_fieldHandle);
+    pglFieldUpdateSpatialOnly(m_fieldHandle, sampleStorage.m_sampleStorageHandle);
 }
 
 OPENPGL_INLINE void Field::UpdateSurface(const SampleStorage& sampleStorage)

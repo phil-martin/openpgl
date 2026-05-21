@@ -75,6 +75,15 @@ OPENPGL_CORE_INTERFACE PGLFieldStatistics pglFieldGetVolumeStatistics(PGLField f
 /// Returns the number of bytes required to hold a device snapshot of this
 /// field, or 0 if the field's directional distribution is not supported by
 /// the device backend (currently DQT is unsupported).
+/// Like `pglFieldUpdate`, but runs only the kd-tree (spatial structure)
+/// pass and skips the per-leaf directional (EM) fitting. Used by the
+/// M9.5 device trainer: host mutates the tree topology; device does
+/// the EM. Caller is expected to follow this with a directional update
+/// step (e.g. via the device-train pipeline + AdoptDeviceTrainedState),
+/// otherwise the per-leaf trainingStatistics stay stale from the
+/// previous iteration.
+OPENPGL_CORE_INTERFACE void pglFieldUpdateSpatialOnly(PGLField field, PGLSampleStorage sampleStorage);
+
 OPENPGL_CORE_INTERFACE size_t pglFieldDeviceSnapshotSize(PGLField field);
 
 /// Writes a device snapshot of this field into `buffer`. Returns the number

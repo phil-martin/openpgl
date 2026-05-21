@@ -140,10 +140,33 @@ public:
     void updateFieldVolume(SampleContainer& samplesVolume) override
     {
         if(samplesVolume.size() > 0) {
-            if(!m_volumeField.isInitialized()) { 
+            if(!m_volumeField.isInitialized()) {
                 m_volumeField.buildField(samplesVolume);
             } else {
                 m_volumeField.updateField(samplesVolume);
+            }
+        }
+        m_iteration++;
+    }
+
+    void updateFieldSpatialOnly(SampleContainer& samplesSurface,
+                                SampleContainer& samplesVolume) override
+    {
+    #if TBB_INTERFACE_VERSION < 12010
+        tbb::task_scheduler_init anonymous;
+    #endif
+        if(samplesSurface.size() > 0) {
+            if(!m_surfaceField.isInitialized()) {
+                m_surfaceField.buildFieldSpatialOnly(samplesSurface);
+            } else {
+                m_surfaceField.updateFieldSpatialOnly(samplesSurface);
+            }
+        }
+        if(samplesVolume.size() > 0) {
+            if(!m_volumeField.isInitialized()) {
+                m_volumeField.buildFieldSpatialOnly(samplesVolume);
+            } else {
+                m_volumeField.updateFieldSpatialOnly(samplesVolume);
             }
         }
         m_iteration++;

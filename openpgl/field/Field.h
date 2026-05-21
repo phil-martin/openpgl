@@ -219,6 +219,88 @@ public:
         m_iteration++;
     }
 
+    /**
+     * @brief Like @ref updateField but skips the per-leaf directional
+     * (EM) update. Runs only the spatial-structure pass — kd-tree leaf
+     * splits / decay decisions — and copies samples into the internal
+     * buffer.
+     *
+     * Used by the M9.5 device trainer: the host calls this so the
+     * kd-tree topology grows on schedule, then a device-side pipeline
+     * handles the directional update and reads the new topology via
+     * `DeviceSnapshotWrite(includeSuffStats=true)`. Calling this
+     * without a follow-up directional update leaves
+     * `Region::trainingStatistics` stale from the previous iteration's
+     * fit; that's intentional — the device pipeline is expected to
+     * overwrite it.
+     *
+     * Also bumps `m_iteration`. Calling sites that mix
+     * `updateField`-style and `updateFieldSpatialOnly`-style calls
+     * across iterations should be consistent — splitFlag handling in
+     * `updateSpatialStructure` defers decay to the next call's
+     * `updateRegions`, which we skip here. The device trainer's
+     * `chi_square_stats_decay` is the device-side equivalent for the
+     * EM accumulators.
+     */
+    void updateFieldSpatialOnly(const SampleContainer& samples)
+    {
+        if(samples.size() > 0)
+        {
+            if(samples_.capacity() < samples.size()) {
+                samples_.reserve(2 * samples.size());
+            }
+            samples_.resize(samples.size());
+#ifdef USE_EMBREE_PARALLEL
+            embree::parallel_for( size_t(0), samples.size(), size_t(4*4096), [&](const embree::range<size_t>& r) {
+#else
+            tbb::parallel_for( tbb::blocked_range<int>(0,samples.size()), [&](tbb::blocked_range<int> r) {
+#endif
+                for (size_t i=r.begin(); i<r.end(); i++)
+                    samples_[i] = samples[i];
+            });
+
+            updateSpatialStructure(samples_);
+        }
+        m_iteration++;
+    }
+
+    /**
+     * @brief Spatial-only equivalent of @ref buildField. Builds the
+     * initial kd-tree from `samples` without fitting per-region
+     * mixtures. Companion to @ref updateFieldSpatialOnly for the M9.5
+     * device-trainer first-iteration path.
+     */
+    void buildFieldSpatialOnly(const SampleContainer& samples)
+    {
+        m_iteration = 0;
+        m_totalSPP  = 0;
+        if(samples.size() > 0)
+        {
+            if(samples_.capacity() < samples.size()) {
+                samples_.reserve(2 * samples.size());
+            }
+            samples_.resize(samples.size());
+#ifdef USE_EMBREE_PARALLEL
+            embree::parallel_for( size_t(0), samples.size(), size_t(4*4096), [&](const embree::range<size_t>& r) {
+#else
+            tbb::parallel_for( tbb::blocked_range<int>(0,samples.size()), [&](tbb::blocked_range<int> r) {
+#endif
+                for (size_t i=r.begin(); i<r.end(); i++)
+                    samples_[i] = samples[i];
+            });
+
+            if(!m_isSceneBoundsSet) {
+                estimateSceneBounds(samples_);
+            }
+            buildSpatialStructure(m_sceneBounds, samples_);
+            /* Mark initialized so subsequent UpdateSpatialOnly calls
+             * go through the update path rather than re-building from
+             * scratch — same convention as buildField. */
+            m_initialized = true;
+        }
+        m_iteration++;
+    }
+
     void resetField()
     {
         m_iteration = 0;
