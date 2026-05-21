@@ -82,6 +82,18 @@ OPENPGL_CORE_INTERFACE size_t pglFieldDeviceSnapshotSize(PGLField field);
 /// unsupported field type).
 OPENPGL_CORE_INTERFACE size_t pglFieldDeviceSnapshotWrite(PGLField field, void* buffer, size_t bufferSize);
 
+/// Like `pglFieldDeviceSnapshotSize`, but lets the caller request the v1.1
+/// device-trainer layout (additional per-leaf sufficient-statistics
+/// sections appended after the v1 sections). `includeSuffStats == 0` is
+/// equivalent to `pglFieldDeviceSnapshotSize`.
+OPENPGL_CORE_INTERFACE size_t pglFieldDeviceSnapshotSizeEx(PGLField field, int includeSuffStats);
+
+/// Like `pglFieldDeviceSnapshotWrite`, but emits the v1.1 device-trainer
+/// layout when `includeSuffStats != 0`. The buffer size must match what
+/// `pglFieldDeviceSnapshotSizeEx` returned for the same value of
+/// `includeSuffStats`.
+OPENPGL_CORE_INTERFACE size_t pglFieldDeviceSnapshotWriteEx(PGLField field, void* buffer, size_t bufferSize, int includeSuffStats);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

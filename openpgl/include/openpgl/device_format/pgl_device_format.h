@@ -31,7 +31,25 @@ extern "C" {
 /** Header magic: little-endian 'PGLF'. */
 #define PGL_DEVICE_FORMAT_MAGIC      ((uint32_t)0x464C4750u)
 
-/** Current wire-format version. Bump on any layout change. */
+/** Current wire-format version.
+ *
+ *  v1 carried tree + leaf-meta + mixtures only.
+ *  v1.1 (still wire-version 1, additive — same magic, same version):
+ *       optionally appends a per-leaf sufficient-statistics section
+ *       per field half (surface, volume). Discoverable via
+ *       `offset_surface_suff_stats` / `offset_volume_suff_stats`
+ *       in the header's previously-reserved slots; these are zero
+ *       on v1 writers, non-zero on v1.1 writers.
+ *
+ *  Both producers and consumers can stay on the wire-version 1
+ *  number: existing v1 readers (the M2 query sampler) walk the
+ *  v1 sections only and ignore the trailing v1.1 sections. v1.1
+ *  readers gate on the new offsets being non-zero before touching
+ *  the new sections.
+ *
+ *  We will bump to 2 only when something *non-additive* changes
+ *  (e.g. a kd-node packing change, a new directional distribution
+ *  family). */
 #define PGL_DEVICE_FORMAT_VERSION    ((uint32_t)1u)
 
 /** Matches OpenPGL 0.6.0's PAVMM instantiation (`MaxComponents=32`). */
@@ -118,7 +136,17 @@ typedef struct pgl_device_field_header
     uint32_t total_size;
     uint32_t pad3;
 
-    uint32_t reserved[4];
+    /** v1.1 additive section offsets. Zero on v1 writers (the original
+     *  query-only snapshot); non-zero on the device trainer's writer.
+     *  Each points at a `pgl_device_pavmm_suff_stats` array sized by
+     *  `num_*_leaves` (so leaf index i in either tree maps to the
+     *  matching record at the corresponding section). The trainer
+     *  uses these to checkpoint per-leaf MAP-prior state across
+     *  training iterations. */
+    uint32_t offset_surface_suff_stats;
+    uint32_t offset_volume_suff_stats;
+
+    uint32_t reserved[2];
 } pgl_device_field_header;
 
 /* ---------------------------------------------------------------------- */
@@ -205,6 +233,67 @@ typedef struct pgl_device_pavmm_mixture
     /* pgl_device_pavmm_lobe lobes[max_components]; */
 } pgl_device_pavmm_mixture;
 
+/**
+ * Per-lobe sufficient-statistics accumulator (16 bytes). One per active
+ * lobe; flattened from the CPU
+ * `SufficientStatistics::sumOfWeightedDirections[k]` /
+ * `sumOfWeightedStats[k]` SoA arrays into AoS for device consumption,
+ * the same way mixture lobes are flattened.
+ *
+ *   sum_dir:    `sumOfWeightedDirections[k]` (running sum of
+ *               `softAssign[k] * sample.weight * sample.direction`)
+ *   sum_weight: `sumOfWeightedStats[k]`      (running sum of
+ *               `softAssign[k] * sample.weight`)
+ *
+ * Both are post-normalization values (CPU calls
+ * `SufficientStatistics::normalize(numSamples)` at end of an EM E-step;
+ * we serialize after that normalization runs).
+ */
+typedef struct pgl_device_pavmm_lobe_stats
+{
+    float sum_dir[3];
+    float sum_weight;
+} pgl_device_pavmm_lobe_stats;
+
+/**
+ * Per-leaf sufficient-statistics header (32 bytes) plus inline per-lobe
+ * accumulators. Layout exactly mirrors `pgl_device_pavmm_mixture`:
+ *
+ *   [pgl_device_pavmm_suff_stats]
+ *   [pgl_device_pavmm_lobe_stats[max_components]]
+ *
+ * Total bytes per leaf in the v1.1 / PAVMM case:
+ *   sizeof(pgl_device_pavmm_suff_stats) + 32 * sizeof(pgl_device_pavmm_lobe_stats)
+ *   = 32 + 32 * 16 = 544 bytes.
+ *
+ * Fields mirror the CPU `SufficientStatistics`:
+ *   num_components:       same as the corresponding mixture's num_components
+ *                         (kept here too so a stale stats section can be
+ *                         detected if the mixture grew via a split).
+ *   normalized:           0/1 — was `normalize()` called since the last
+ *                         `clear()`? CPU consumers gate normalize-vs-raw
+ *                         arithmetic on this. Serialized state from the
+ *                         CPU trainer is always `normalized = 1`.
+ *   num_samples:          count of samples that fed the most recent
+ *                         `clear+E-step+normalize` cycle (a float per CPU).
+ *   overall_num_samples:  cumulative count across all prior iterations'
+ *                         `previousStats += currentStats` accumulations.
+ *                         M-step uses this for the mean-cosine prior's
+ *                         `partialNumSamples = vmm._weights[k] * overall`.
+ *   sum_weights:          `reduce_add(sumOfWeightedStats)` after the most
+ *                         recent normalize step.
+ */
+typedef struct pgl_device_pavmm_suff_stats
+{
+    uint32_t num_components;
+    uint32_t normalized;
+    float    num_samples;
+    float    overall_num_samples;
+    float    sum_weights;
+    uint32_t pad[3];
+    /* pgl_device_pavmm_lobe_stats lobes[max_components]; */
+} pgl_device_pavmm_suff_stats;
+
 /* ---------------------------------------------------------------------- */
 /* Compile-time layout checks                                              */
 /* ---------------------------------------------------------------------- */
@@ -220,6 +309,10 @@ static_assert(sizeof(pgl_device_pavmm_lobe) == 40,
               "pgl_device_pavmm_lobe must be exactly 40 bytes");
 static_assert(sizeof(pgl_device_pavmm_mixture) == 16,
               "pgl_device_pavmm_mixture must be exactly 16 bytes");
+static_assert(sizeof(pgl_device_pavmm_lobe_stats) == 16,
+              "pgl_device_pavmm_lobe_stats must be exactly 16 bytes");
+static_assert(sizeof(pgl_device_pavmm_suff_stats) == 32,
+              "pgl_device_pavmm_suff_stats must be exactly 32 bytes");
 #endif
 
 #ifdef __cplusplus

@@ -79,6 +79,21 @@ struct Field
     size_t DeviceSnapshotWrite(void* buffer, size_t bufferSize) const;
 
     /**
+     * @brief Like @ref DeviceSnapshotSize, but optionally appends the
+     * trailing v1.1 per-leaf sufficient-statistics sections used by the
+     * device trainer for the MAP prior. `includeSuffStats == false`
+     * is the same layout as @ref DeviceSnapshotSize.
+     */
+    size_t DeviceSnapshotSize(bool includeSuffStats) const;
+
+    /**
+     * @brief Like @ref DeviceSnapshotWrite, but optionally emits the
+     * v1.1 trainer layout. The buffer size must match what
+     * `DeviceSnapshotSize(includeSuffStats)` returned for the same value.
+     */
+    size_t DeviceSnapshotWrite(void* buffer, size_t bufferSize, bool includeSuffStats) const;
+
+    /**
      * @brief Sets the bounding box of the scenes.
      *
      * Sets the bounding box of the scene. This bounding box is used as
@@ -195,6 +210,20 @@ OPENPGL_INLINE size_t Field::DeviceSnapshotWrite(void* buffer, size_t bufferSize
 {
     OPENPGL_ASSERT(m_fieldHandle);
     return pglFieldDeviceSnapshotWrite(m_fieldHandle, buffer, bufferSize);
+}
+
+OPENPGL_INLINE size_t Field::DeviceSnapshotSize(bool includeSuffStats) const
+{
+    OPENPGL_ASSERT(m_fieldHandle);
+    return pglFieldDeviceSnapshotSizeEx(m_fieldHandle, includeSuffStats ? 1 : 0);
+}
+
+OPENPGL_INLINE size_t Field::DeviceSnapshotWrite(void* buffer, size_t bufferSize,
+                                                 bool includeSuffStats) const
+{
+    OPENPGL_ASSERT(m_fieldHandle);
+    return pglFieldDeviceSnapshotWriteEx(m_fieldHandle, buffer, bufferSize,
+                                         includeSuffStats ? 1 : 0);
 }
 
 OPENPGL_INLINE size_t Field::GetIteration() const

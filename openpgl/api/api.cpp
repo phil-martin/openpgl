@@ -154,6 +154,22 @@ extern "C" OPENPGL_DLLEXPORT size_t pglFieldDeviceSnapshotWrite(PGLField field, 
 }
 OPENPGL_CATCH_END(0)
 
+extern "C" OPENPGL_DLLEXPORT size_t pglFieldDeviceSnapshotSizeEx(PGLField field, int includeSuffStats)OPENPGL_CATCH_BEGIN
+{
+    THROW_IF_NULL_OBJECT(field);
+    return ((IGuidingField *)field)->deviceSnapshotSize(includeSuffStats != 0);
+}
+OPENPGL_CATCH_END(0)
+
+extern "C" OPENPGL_DLLEXPORT size_t pglFieldDeviceSnapshotWriteEx(PGLField field, void* buffer, size_t bufferSize, int includeSuffStats)OPENPGL_CATCH_BEGIN
+{
+    THROW_IF_NULL_OBJECT(field);
+    if (!buffer)
+        return 0;
+    return ((IGuidingField *)field)->deviceSnapshotWrite(buffer, bufferSize, includeSuffStats != 0);
+}
+OPENPGL_CATCH_END(0)
+
 extern "C" OPENPGL_DLLEXPORT size_t pglFieldGetIteration(PGLField field)OPENPGL_CATCH_BEGIN
 {
     auto *gField = (IGuidingField *)field;

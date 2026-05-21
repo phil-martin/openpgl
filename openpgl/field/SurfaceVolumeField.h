@@ -239,15 +239,18 @@ public:
         return stats;
     }
 
-    size_t deviceSnapshotSize() const override
+    size_t deviceSnapshotSize(bool includeSuffStats = false) const override
     {
-        return deviceSnapshotSizeImpl(SnapshotDispatch<DirectionalDistribution>{});
+        return deviceSnapshotSizeImpl(SnapshotDispatch<DirectionalDistribution>{},
+                                      includeSuffStats);
     }
 
-    size_t deviceSnapshotWrite(void* buffer, size_t bufferSize) const override
+    size_t deviceSnapshotWrite(void* buffer, size_t bufferSize,
+                               bool includeSuffStats = false) const override
     {
         return deviceSnapshotWriteImpl(
-            SnapshotDispatch<DirectionalDistribution>{}, buffer, bufferSize);
+            SnapshotDispatch<DirectionalDistribution>{}, buffer, bufferSize,
+            includeSuffStats);
     }
 
 private:
@@ -259,31 +262,34 @@ private:
     struct SnapshotDispatch {};
 
     template <typename TDist>
-    size_t deviceSnapshotSizeImpl(SnapshotDispatch<TDist>) const
+    size_t deviceSnapshotSizeImpl(SnapshotDispatch<TDist>, bool) const
     {
         return 0;
     }
     template <typename TDist>
     size_t deviceSnapshotWriteImpl(SnapshotDispatch<TDist>,
-                                   void*, size_t) const
+                                   void*, size_t, bool) const
     {
         return 0;
     }
 
     template <int V, int M, bool P>
     size_t deviceSnapshotSizeImpl(
-        SnapshotDispatch<openpgl::ParallaxAwareVonMisesFisherMixture<V, M, P>>) const
+        SnapshotDispatch<openpgl::ParallaxAwareVonMisesFisherMixture<V, M, P>>,
+        bool includeSuffStats) const
     {
         return openpgl::device_snapshot::snapshotSize(
-            m_surfaceField, m_volumeField);
+            m_surfaceField, m_volumeField, includeSuffStats);
     }
     template <int V, int M, bool P>
     size_t deviceSnapshotWriteImpl(
         SnapshotDispatch<openpgl::ParallaxAwareVonMisesFisherMixture<V, M, P>>,
-        void* buffer, size_t bufferSize) const
+        void* buffer, size_t bufferSize,
+        bool includeSuffStats) const
     {
         return openpgl::device_snapshot::writeSnapshot<FieldType, P>(
-            m_surfaceField, m_volumeField, buffer, bufferSize);
+            m_surfaceField, m_volumeField, buffer, bufferSize,
+            includeSuffStats);
     }
 
 private:

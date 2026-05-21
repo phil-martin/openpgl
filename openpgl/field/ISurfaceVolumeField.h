@@ -65,17 +65,30 @@ struct ISurfaceVolumeField
     /// supported on the device (currently: DQT). See
     /// `include/openpgl/device_format/pgl_device_format.h` for the byte
     /// layout.
-    virtual size_t deviceSnapshotSize() const { return 0; }
+    ///
+    /// `includeSuffStats` controls whether the trailing v1.1 per-leaf
+    /// sufficient-statistics sections are part of the layout. Default
+    /// false matches the v1 (query-only) snapshot Cycles consumes today.
+    virtual size_t deviceSnapshotSize(bool includeSuffStats = false) const
+    {
+        (void)includeSuffStats;
+        return 0;
+    }
 
     /// @brief Write the on-device wire-format snapshot for this field into
     /// `buffer`. Returns the number of bytes written, or 0 if (a) the field
     /// is not supported on the device, (b) the buffer is null, or (c) the
     /// buffer is too small (in which case the caller should query
     /// `deviceSnapshotSize` first and retry).
-    virtual size_t deviceSnapshotWrite(void* buffer, size_t bufferSize) const
+    ///
+    /// `includeSuffStats` must match the value passed to the sizing call
+    /// that produced `bufferSize`.
+    virtual size_t deviceSnapshotWrite(void* buffer, size_t bufferSize,
+                                       bool includeSuffStats = false) const
     {
         (void)buffer;
         (void)bufferSize;
+        (void)includeSuffStats;
         return 0;
     }
 };

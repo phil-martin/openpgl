@@ -93,6 +93,48 @@ OPENPGL_DEVICE_INLINE const pgl_device_pavmm_lobe* snapshot_mixture_lobes(
 }
 
 /* ---------------------------------------------------------------------- */
+/* Per-leaf sufficient-stats pointer math (v1.1 sections)                 */
+/* ---------------------------------------------------------------------- */
+
+OPENPGL_DEVICE_INLINE uint32_t snapshot_suff_stats_stride(const pgl_device_field_header* hdr)
+{
+    return (uint32_t)sizeof(pgl_device_pavmm_suff_stats) +
+           hdr->max_components * (uint32_t)sizeof(pgl_device_pavmm_lobe_stats);
+}
+
+OPENPGL_DEVICE_INLINE pgl_device_pavmm_suff_stats* snapshot_suff_stats_at(
+    const pgl_device_field_header* hdr,
+    uint8_t* buffer,
+    uint32_t section_offset,
+    uint32_t leaf_idx)
+{
+    return reinterpret_cast<pgl_device_pavmm_suff_stats*>(
+        buffer + section_offset + leaf_idx * snapshot_suff_stats_stride(hdr));
+}
+
+OPENPGL_DEVICE_INLINE const pgl_device_pavmm_suff_stats* snapshot_suff_stats_at(
+    const pgl_device_field_header* hdr,
+    const uint8_t* buffer,
+    uint32_t section_offset,
+    uint32_t leaf_idx)
+{
+    return reinterpret_cast<const pgl_device_pavmm_suff_stats*>(
+        buffer + section_offset + leaf_idx * snapshot_suff_stats_stride(hdr));
+}
+
+OPENPGL_DEVICE_INLINE pgl_device_pavmm_lobe_stats* snapshot_lobe_stats(
+    pgl_device_pavmm_suff_stats* stats)
+{
+    return reinterpret_cast<pgl_device_pavmm_lobe_stats*>(stats + 1);
+}
+
+OPENPGL_DEVICE_INLINE const pgl_device_pavmm_lobe_stats* snapshot_lobe_stats(
+    const pgl_device_pavmm_suff_stats* stats)
+{
+    return reinterpret_cast<const pgl_device_pavmm_lobe_stats*>(stats + 1);
+}
+
+/* ---------------------------------------------------------------------- */
 /* Mixture load / store                                                   */
 /* ---------------------------------------------------------------------- */
 
@@ -167,6 +209,85 @@ OPENPGL_DEVICE_INLINE void em_store_mixture(const pgl_device_field_header* hdr,
         lobes[k].normalization = PGL_DEVICE_ONE_OVER_FOUR_PI;
         lobes[k].e_minus_2_kappa = 1.f;
         lobes[k].mean_cosine = 0.f;
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Per-leaf sufficient-stats load / store                                 */
+/* ---------------------------------------------------------------------- */
+
+/**
+ * Copy a leaf's v1.1 sufficient-statistics record from a device snapshot
+ * into an `EmStats`. `section_offset` must come from the header's
+ * `offset_surface_suff_stats` or `offset_volume_suff_stats`. The caller
+ * is responsible for verifying that the offset is non-zero (i.e. the
+ * snapshot actually carries the v1.1 sections); a v1 snapshot has no
+ * suff-stats data and the caller should fall back to
+ * `em_stats_clear_all` instead.
+ *
+ * Reads `num_components` lobe-stats records and zero-initialises the
+ * EmStats slots past that.
+ */
+OPENPGL_DEVICE_INLINE void em_load_stats(const pgl_device_field_header* hdr,
+                                         const uint8_t* buffer,
+                                         uint32_t section_offset,
+                                         uint32_t leaf_idx,
+                                         EmStats* S)
+{
+    const pgl_device_pavmm_suff_stats* src =
+        snapshot_suff_stats_at(hdr, buffer, section_offset, leaf_idx);
+    const pgl_device_pavmm_lobe_stats* lobes = snapshot_lobe_stats(src);
+    S->num_components = src->num_components;
+    S->normalized = src->normalized;
+    S->num_samples = src->num_samples;
+    S->overall_num_samples = src->overall_num_samples;
+    S->sum_weights = src->sum_weights;
+    for (uint32_t k = 0; k < S->num_components; ++k) {
+        S->lobes[k].sum_dir[0] = lobes[k].sum_dir[0];
+        S->lobes[k].sum_dir[1] = lobes[k].sum_dir[1];
+        S->lobes[k].sum_dir[2] = lobes[k].sum_dir[2];
+        S->lobes[k].sum_weight = lobes[k].sum_weight;
+    }
+    for (uint32_t k = S->num_components;
+         k < (uint32_t)PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS; ++k) {
+        S->lobes[k].sum_dir[0] = 0.f;
+        S->lobes[k].sum_dir[1] = 0.f;
+        S->lobes[k].sum_dir[2] = 0.f;
+        S->lobes[k].sum_weight = 0.f;
+    }
+}
+
+/**
+ * Write a leaf's updated sufficient-statistics record into a snapshot's
+ * v1.1 section. Zero-fills slots past `num_components` so a stale
+ * snapshot's old per-lobe accumulators don't leak forward.
+ */
+OPENPGL_DEVICE_INLINE void em_store_stats(const pgl_device_field_header* hdr,
+                                          uint8_t* buffer,
+                                          uint32_t section_offset,
+                                          uint32_t leaf_idx,
+                                          const EmStats* S)
+{
+    pgl_device_pavmm_suff_stats* dst =
+        snapshot_suff_stats_at(hdr, buffer, section_offset, leaf_idx);
+    pgl_device_pavmm_lobe_stats* lobes = snapshot_lobe_stats(dst);
+    dst->num_components = S->num_components;
+    dst->normalized = S->normalized;
+    dst->num_samples = S->num_samples;
+    dst->overall_num_samples = S->overall_num_samples;
+    dst->sum_weights = S->sum_weights;
+    dst->pad[0] = dst->pad[1] = dst->pad[2] = 0u;
+    for (uint32_t k = 0; k < S->num_components; ++k) {
+        lobes[k].sum_dir[0] = S->lobes[k].sum_dir[0];
+        lobes[k].sum_dir[1] = S->lobes[k].sum_dir[1];
+        lobes[k].sum_dir[2] = S->lobes[k].sum_dir[2];
+        lobes[k].sum_weight = S->lobes[k].sum_weight;
+    }
+    for (uint32_t k = S->num_components; k < hdr->max_components; ++k) {
+        lobes[k].sum_dir[0] = 0.f;
+        lobes[k].sum_dir[1] = 0.f;
+        lobes[k].sum_dir[2] = 0.f;
+        lobes[k].sum_weight = 0.f;
     }
 }
 

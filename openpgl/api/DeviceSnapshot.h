@@ -38,9 +38,22 @@ inline uint32_t pavmmMixtureBytes()
                         sizeof(pgl_device_pavmm_lobe));
 }
 
+/// Bytes per per-leaf sufficient-statistics record (header + 32 lobe stats).
+inline uint32_t pavmmSuffStatsBytes()
+{
+    return uint32_t(sizeof(pgl_device_pavmm_suff_stats) +
+                    PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS *
+                        sizeof(pgl_device_pavmm_lobe_stats));
+}
+
 /// Layout descriptor: the offsets and sizes of every section in the buffer
 /// for a given (num_surface_nodes, num_volume_nodes, num_surface_leaves,
 /// num_volume_leaves) combination.
+///
+/// Sections marked v1.1 are only present when the writer was told to emit
+/// trainer state (`include_suff_stats=true`); v1 writers leave the
+/// matching offsets at 0 in the header so v1.1 readers know to skip the
+/// load step and zero-initialise their EmStats instead.
 struct Layout
 {
     uint32_t num_surface_kdtree_nodes;
@@ -55,13 +68,18 @@ struct Layout
     uint32_t offset_surface_mixtures;
     uint32_t offset_volume_mixtures;
 
+    /// v1.1 — zero if not included in this snapshot.
+    uint32_t offset_surface_suff_stats;
+    uint32_t offset_volume_suff_stats;
+
     uint32_t total_size;
 };
 
 inline Layout computeLayout(uint32_t numSurfaceNodes,
                             uint32_t numVolumeNodes,
                             uint32_t numSurfaceLeaves,
-                            uint32_t numVolumeLeaves)
+                            uint32_t numVolumeLeaves,
+                            bool include_suff_stats)
 {
     Layout L{};
     L.num_surface_kdtree_nodes = numSurfaceNodes;
@@ -69,8 +87,9 @@ inline Layout computeLayout(uint32_t numSurfaceNodes,
     L.num_surface_leaves       = numSurfaceLeaves;
     L.num_volume_leaves        = numVolumeLeaves;
 
-    const uint32_t mixBytes = pavmmMixtureBytes();
-    const uint32_t A        = PGL_DEVICE_FORMAT_SECTION_ALIGN;
+    const uint32_t mixBytes  = pavmmMixtureBytes();
+    const uint32_t statBytes = pavmmSuffStatsBytes();
+    const uint32_t A         = PGL_DEVICE_FORMAT_SECTION_ALIGN;
 
     uint32_t off = alignUp(uint32_t(sizeof(pgl_device_field_header)), A);
     L.offset_surface_kdtree_nodes = off;
@@ -97,6 +116,20 @@ inline Layout computeLayout(uint32_t numSurfaceNodes,
     off += numVolumeLeaves * mixBytes;
     off = alignUp(off, A);
 
+    if (include_suff_stats) {
+        L.offset_surface_suff_stats = off;
+        off += numSurfaceLeaves * statBytes;
+        off = alignUp(off, A);
+
+        L.offset_volume_suff_stats = off;
+        off += numVolumeLeaves * statBytes;
+        off = alignUp(off, A);
+    }
+    else {
+        L.offset_surface_suff_stats = 0u;
+        L.offset_volume_suff_stats = 0u;
+    }
+
     L.total_size = off;
     return L;
 }
@@ -112,6 +145,17 @@ inline pgl_device_pavmm_mixture* mixtureAt(uint8_t* base, uint32_t i)
 inline pgl_device_pavmm_lobe* lobesOf(pgl_device_pavmm_mixture* m)
 {
     return reinterpret_cast<pgl_device_pavmm_lobe*>(m + 1);
+}
+
+inline pgl_device_pavmm_suff_stats* suffStatsAt(uint8_t* base, uint32_t i)
+{
+    return reinterpret_cast<pgl_device_pavmm_suff_stats*>(
+        base + i * pavmmSuffStatsBytes());
+}
+
+inline pgl_device_pavmm_lobe_stats* lobeStatsOf(pgl_device_pavmm_suff_stats* s)
+{
+    return reinterpret_cast<pgl_device_pavmm_lobe_stats*>(s + 1);
 }
 
 /// Flatten a PAVMM mixture's SoA `embree::vfloat<VecSize>` storage into the
@@ -164,17 +208,54 @@ inline void writeMixture(
     }
 }
 
+/// Flatten one CPU `SufficientStatistics` instance (SoA per-lane vectors)
+/// into the device's AoS `pgl_device_pavmm_suff_stats` + lobe-stats array.
+/// Always writes `MaxComp` lobe entries; unused slots get zero
+/// accumulators (matches a freshly-cleared SufficientStatistics).
+template <typename TSuffStats, int VecSize, int MaxComp>
+inline void writeSuffStats(const TSuffStats& s,
+                           pgl_device_pavmm_suff_stats* outHeader)
+{
+    outHeader->num_components       = uint32_t(s.numComponents);
+    outHeader->normalized           = s.normalized ? 1u : 0u;
+    outHeader->num_samples          = s.numSamples;
+    outHeader->overall_num_samples  = s.overallNumSamples;
+    outHeader->sum_weights          = s.sumWeights;
+    outHeader->pad[0] = outHeader->pad[1] = outHeader->pad[2] = 0u;
+
+    pgl_device_pavmm_lobe_stats* lobes = lobeStatsOf(outHeader);
+    for (int k = 0; k < MaxComp; ++k) {
+        lobes[k].sum_dir[0]  = 0.f;
+        lobes[k].sum_dir[1]  = 0.f;
+        lobes[k].sum_dir[2]  = 0.f;
+        lobes[k].sum_weight  = 0.f;
+    }
+
+    const int K = int(s.numComponents);
+    for (int k = 0; k < K; ++k) {
+        const int vec  = k / VecSize;
+        const int lane = k % VecSize;
+        lobes[k].sum_dir[0]  = s.sumOfWeightedDirections[vec].x[lane];
+        lobes[k].sum_dir[1]  = s.sumOfWeightedDirections[vec].y[lane];
+        lobes[k].sum_dir[2]  = s.sumOfWeightedDirections[vec].z[lane];
+        lobes[k].sum_weight  = s.sumOfWeightedStats[vec][lane];
+    }
+}
+
 /// Flatten one of the two halves (surface or volume) of a Field into the
 /// already-allocated buffer regions. `nodesOut` must point at room for
 /// `field.getSpatialStructure().getNumNodes()` kd-tree nodes, `leafMetaOut`
 /// at room for `field.getRegionStorage().size()` leaf-meta entries, and
 /// `mixturesOut` at room for `field.getRegionStorage().size()` mixtures
-/// (header + 32 lobes each).
+/// (header + 32 lobes each). When `suffStatsOut` is non-null it must
+/// have room for `field.getRegionStorage().size()` v1.1 suff-stats
+/// records.
 template <typename TField>
 inline void writeFieldHalf(const TField& field,
                            pgl_device_kdtree_node* nodesOut,
                            pgl_device_leaf_meta*   leafMetaOut,
-                           uint8_t*                mixturesOut)
+                           uint8_t*                mixturesOut,
+                           uint8_t*                suffStatsOut = nullptr)
 {
     /* Tree topology — KDNode and pgl_device_kdtree_node are bit-identical
      * (and the size assertion in the header enforces that), so a memcpy
@@ -207,30 +288,51 @@ inline void writeFieldHalf(const TField& field,
 
         writeMixture(r.distribution,
                      mixtureAt(mixturesOut, uint32_t(i)));
+
+        if (suffStatsOut) {
+            /* trainingStatistics is the ASMF Statistics wrapper; we
+             * persist its EM sufficientStatistics. Chi-square split
+             * stats are explicitly NOT persisted here — they're a
+             * separate machine that the M9.4 work will wire up. */
+            constexpr int kVecSize =
+                std::remove_reference<decltype(r.distribution)>::type::VectorSize;
+            constexpr int kMaxComp =
+                std::remove_reference<decltype(r.distribution)>::type::MaxComponents;
+            writeSuffStats<decltype(r.trainingStatistics.sufficientStatistics),
+                           kVecSize, kMaxComp>(
+                r.trainingStatistics.sufficientStatistics,
+                suffStatsAt(suffStatsOut, uint32_t(i)));
+        }
     }
 }
 
 /// Compute the byte size a snapshot would take for a SurfaceVolumeField that
-/// has `surface` and `volume` member fields.
+/// has `surface` and `volume` member fields. `include_suff_stats` selects
+/// the v1 vs v1.1 layout — must match what the writer will use.
 template <typename TField>
-inline size_t snapshotSize(const TField& surface, const TField& volume)
+inline size_t snapshotSize(const TField& surface, const TField& volume,
+                           bool include_suff_stats = false)
 {
     const Layout L = computeLayout(
         uint32_t(surface.getSpatialStructure().getNumNodes()),
         uint32_t(volume.getSpatialStructure().getNumNodes()),
         uint32_t(surface.getRegionStorage().size()),
-        uint32_t(volume.getRegionStorage().size()));
+        uint32_t(volume.getRegionStorage().size()),
+        include_suff_stats);
     return L.total_size;
 }
 
 /// Top-level entry. Writes a full snapshot for a SurfaceVolumeField into
 /// `buffer`. Returns the number of bytes written, or 0 on error
-/// (insufficient buffer size, etc).
+/// (insufficient buffer size, etc). When `include_suff_stats` is true,
+/// emits the v1.1 trailing per-leaf sufficient-statistics sections so
+/// the device trainer can pick them up as MAP prior input.
 template <typename TField, bool UseParallax>
 inline size_t writeSnapshot(const TField& surface,
                             const TField& volume,
                             void* buffer,
-                            size_t bufferSize)
+                            size_t bufferSize,
+                            bool include_suff_stats = false)
 {
     if (!buffer)
         return 0;
@@ -239,7 +341,8 @@ inline size_t writeSnapshot(const TField& surface,
         uint32_t(surface.getSpatialStructure().getNumNodes()),
         uint32_t(volume.getSpatialStructure().getNumNodes()),
         uint32_t(surface.getRegionStorage().size()),
-        uint32_t(volume.getRegionStorage().size()));
+        uint32_t(volume.getRegionStorage().size()),
+        include_suff_stats);
 
     if (bufferSize < L.total_size)
         return 0;
@@ -292,17 +395,24 @@ inline size_t writeSnapshot(const TField& surface,
     hdr->offset_volume_mixtures      = L.offset_volume_mixtures;
     hdr->total_size                  = L.total_size;
 
+    /* v1.1: zero when omitted so v1.1 consumers know to fall back to a
+     * cleared EmStats per leaf. */
+    hdr->offset_surface_suff_stats   = L.offset_surface_suff_stats;
+    hdr->offset_volume_suff_stats    = L.offset_volume_suff_stats;
+
     uint8_t* base = reinterpret_cast<uint8_t*>(buffer);
     writeFieldHalf(
         surface,
         reinterpret_cast<pgl_device_kdtree_node*>(base + L.offset_surface_kdtree_nodes),
         reinterpret_cast<pgl_device_leaf_meta*>  (base + L.offset_surface_leaf_meta),
-        base + L.offset_surface_mixtures);
+        base + L.offset_surface_mixtures,
+        include_suff_stats ? (base + L.offset_surface_suff_stats) : nullptr);
     writeFieldHalf(
         volume,
         reinterpret_cast<pgl_device_kdtree_node*>(base + L.offset_volume_kdtree_nodes),
         reinterpret_cast<pgl_device_leaf_meta*>  (base + L.offset_volume_leaf_meta),
-        base + L.offset_volume_mixtures);
+        base + L.offset_volume_mixtures,
+        include_suff_stats ? (base + L.offset_volume_suff_stats) : nullptr);
 
     return L.total_size;
 }
