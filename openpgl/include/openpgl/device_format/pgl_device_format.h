@@ -146,7 +146,14 @@ typedef struct pgl_device_field_header
     uint32_t offset_surface_suff_stats;
     uint32_t offset_volume_suff_stats;
 
-    uint32_t reserved[2];
+    /** v1.1 spatial-statistics sections. Zero when the writer was a
+     *  v1 (query-only) snapshot; non-zero on the device trainer's
+     *  writer. Mirrors CPU `Region::sampleStatistics` — running
+     *  spatial mean/variance/bounds/numSamples per leaf, used by the
+     *  decide-to-split logic to choose the split axis and detect
+     *  when a leaf has accumulated enough samples to subdivide. */
+    uint32_t offset_surface_spatial_stats;
+    uint32_t offset_volume_spatial_stats;
 } pgl_device_field_header;
 
 /* ---------------------------------------------------------------------- */
@@ -294,6 +301,40 @@ typedef struct pgl_device_pavmm_suff_stats
     /* pgl_device_pavmm_lobe_stats lobes[max_components]; */
 } pgl_device_pavmm_suff_stats;
 
+/**
+ * Per-leaf spatial-statistics record (64 bytes). One per leaf in the
+ * matching field half. Mirrors the CPU `openpgl::SampleStatistics`
+ * struct that lives in `Region::sampleStatistics`:
+ *
+ *   mean:             running mean of sample positions (Welford / online
+ *                     formulation on CPU; the on-device merger uses the
+ *                     parallel-variance combine form).
+ *   sample_variance:  sum-of-squared-deviations (not divided by
+ *                     numSamples!) — same convention as CPU's
+ *                     `SampleStatistics::sampleVariance`. The true
+ *                     variance is `sample_variance / num_samples`.
+ *   bounds_min/max:   AABB of the sample positions seen so far.
+ *   num_samples:      cumulative sample count (a float on CPU so the
+ *                     decay-on-split machinery doesn't lose precision).
+ *
+ * Used together with the wire-format mixtures + suff-stats by the
+ * device trainer's decide-to-split pass:
+ *   - splits when `num_samples + new_iter_samples > maxSamples`
+ *   - axis = argmax of the (sample_variance / num_samples) vector
+ *   - split position = mean[axis]
+ *   - post-split, both sides get their stats merged with the per-iter
+ *     contribution and decayed (CPU's split-with-decay routine).
+ */
+typedef struct pgl_device_spatial_stats
+{
+    float mean[3];
+    float sample_variance[3];
+    float bounds_min[3];
+    float bounds_max[3];
+    float num_samples;
+    uint32_t pad[3];
+} pgl_device_spatial_stats;
+
 /* ---------------------------------------------------------------------- */
 /* Compile-time layout checks                                              */
 /* ---------------------------------------------------------------------- */
@@ -313,6 +354,8 @@ static_assert(sizeof(pgl_device_pavmm_lobe_stats) == 16,
               "pgl_device_pavmm_lobe_stats must be exactly 16 bytes");
 static_assert(sizeof(pgl_device_pavmm_suff_stats) == 32,
               "pgl_device_pavmm_suff_stats must be exactly 32 bytes");
+static_assert(sizeof(pgl_device_spatial_stats) == 64,
+              "pgl_device_spatial_stats must be exactly 64 bytes");
 #endif
 
 #ifdef __cplusplus

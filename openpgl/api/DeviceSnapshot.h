@@ -46,6 +46,12 @@ inline uint32_t pavmmSuffStatsBytes()
                         sizeof(pgl_device_pavmm_lobe_stats));
 }
 
+/// Bytes per per-leaf spatial-statistics record (one struct, fixed size).
+inline uint32_t spatialStatsBytes()
+{
+    return uint32_t(sizeof(pgl_device_spatial_stats));
+}
+
 /// Layout descriptor: the offsets and sizes of every section in the buffer
 /// for a given (num_surface_nodes, num_volume_nodes, num_surface_leaves,
 /// num_volume_leaves) combination.
@@ -71,6 +77,10 @@ struct Layout
     /// v1.1 — zero if not included in this snapshot.
     uint32_t offset_surface_suff_stats;
     uint32_t offset_volume_suff_stats;
+
+    /// v1.1 — zero if not included in this snapshot.
+    uint32_t offset_surface_spatial_stats;
+    uint32_t offset_volume_spatial_stats;
 
     uint32_t total_size;
 };
@@ -124,10 +134,21 @@ inline Layout computeLayout(uint32_t numSurfaceNodes,
         L.offset_volume_suff_stats = off;
         off += numVolumeLeaves * statBytes;
         off = alignUp(off, A);
+
+        const uint32_t spatBytes = spatialStatsBytes();
+        L.offset_surface_spatial_stats = off;
+        off += numSurfaceLeaves * spatBytes;
+        off = alignUp(off, A);
+
+        L.offset_volume_spatial_stats = off;
+        off += numVolumeLeaves * spatBytes;
+        off = alignUp(off, A);
     }
     else {
         L.offset_surface_suff_stats = 0u;
         L.offset_volume_suff_stats = 0u;
+        L.offset_surface_spatial_stats = 0u;
+        L.offset_volume_spatial_stats = 0u;
     }
 
     L.total_size = off;
@@ -156,6 +177,12 @@ inline pgl_device_pavmm_suff_stats* suffStatsAt(uint8_t* base, uint32_t i)
 inline pgl_device_pavmm_lobe_stats* lobeStatsOf(pgl_device_pavmm_suff_stats* s)
 {
     return reinterpret_cast<pgl_device_pavmm_lobe_stats*>(s + 1);
+}
+
+inline pgl_device_spatial_stats* spatialStatsAt(uint8_t* base, uint32_t i)
+{
+    return reinterpret_cast<pgl_device_spatial_stats*>(
+        base + i * spatialStatsBytes());
 }
 
 /// Flatten a PAVMM mixture's SoA `embree::vfloat<VecSize>` storage into the
@@ -208,6 +235,30 @@ inline void writeMixture(
     }
 }
 
+/// Flatten a CPU `openpgl::SampleStatistics` instance into the device's
+/// `pgl_device_spatial_stats` record. All fields are bit-equivalent —
+/// the CPU `sampleVariance` field already stores the "sum of squared
+/// deviations" (not divided by numSamples), which matches the wire
+/// format's `sample_variance` semantics.
+template <typename TSampleStats>
+inline void writeSpatialStats(const TSampleStats& s, pgl_device_spatial_stats* out)
+{
+    out->mean[0] = s.mean.x;
+    out->mean[1] = s.mean.y;
+    out->mean[2] = s.mean.z;
+    out->sample_variance[0] = s.sampleVariance.x;
+    out->sample_variance[1] = s.sampleVariance.y;
+    out->sample_variance[2] = s.sampleVariance.z;
+    out->bounds_min[0] = s.sampleBounds.lower.x;
+    out->bounds_min[1] = s.sampleBounds.lower.y;
+    out->bounds_min[2] = s.sampleBounds.lower.z;
+    out->bounds_max[0] = s.sampleBounds.upper.x;
+    out->bounds_max[1] = s.sampleBounds.upper.y;
+    out->bounds_max[2] = s.sampleBounds.upper.z;
+    out->num_samples = s.numSamples;
+    out->pad[0] = out->pad[1] = out->pad[2] = 0u;
+}
+
 /// Flatten one CPU `SufficientStatistics` instance (SoA per-lane vectors)
 /// into the device's AoS `pgl_device_pavmm_suff_stats` + lobe-stats array.
 /// Always writes `MaxComp` lobe entries; unused slots get zero
@@ -255,7 +306,8 @@ inline void writeFieldHalf(const TField& field,
                            pgl_device_kdtree_node* nodesOut,
                            pgl_device_leaf_meta*   leafMetaOut,
                            uint8_t*                mixturesOut,
-                           uint8_t*                suffStatsOut = nullptr)
+                           uint8_t*                suffStatsOut = nullptr,
+                           uint8_t*                spatialStatsOut = nullptr)
 {
     /* Tree topology — KDNode and pgl_device_kdtree_node are bit-identical
      * (and the size assertion in the header enforces that), so a memcpy
@@ -302,6 +354,11 @@ inline void writeFieldHalf(const TField& field,
                            kVecSize, kMaxComp>(
                 r.trainingStatistics.sufficientStatistics,
                 suffStatsAt(suffStatsOut, uint32_t(i)));
+        }
+
+        if (spatialStatsOut) {
+            writeSpatialStats(r.sampleStatistics,
+                              spatialStatsAt(spatialStatsOut, uint32_t(i)));
         }
     }
 }
@@ -397,8 +454,10 @@ inline size_t writeSnapshot(const TField& surface,
 
     /* v1.1: zero when omitted so v1.1 consumers know to fall back to a
      * cleared EmStats per leaf. */
-    hdr->offset_surface_suff_stats   = L.offset_surface_suff_stats;
-    hdr->offset_volume_suff_stats    = L.offset_volume_suff_stats;
+    hdr->offset_surface_suff_stats     = L.offset_surface_suff_stats;
+    hdr->offset_volume_suff_stats      = L.offset_volume_suff_stats;
+    hdr->offset_surface_spatial_stats  = L.offset_surface_spatial_stats;
+    hdr->offset_volume_spatial_stats   = L.offset_volume_spatial_stats;
 
     uint8_t* base = reinterpret_cast<uint8_t*>(buffer);
     writeFieldHalf(
@@ -406,13 +465,15 @@ inline size_t writeSnapshot(const TField& surface,
         reinterpret_cast<pgl_device_kdtree_node*>(base + L.offset_surface_kdtree_nodes),
         reinterpret_cast<pgl_device_leaf_meta*>  (base + L.offset_surface_leaf_meta),
         base + L.offset_surface_mixtures,
-        include_suff_stats ? (base + L.offset_surface_suff_stats) : nullptr);
+        include_suff_stats ? (base + L.offset_surface_suff_stats) : nullptr,
+        include_suff_stats ? (base + L.offset_surface_spatial_stats) : nullptr);
     writeFieldHalf(
         volume,
         reinterpret_cast<pgl_device_kdtree_node*>(base + L.offset_volume_kdtree_nodes),
         reinterpret_cast<pgl_device_leaf_meta*>  (base + L.offset_volume_leaf_meta),
         base + L.offset_volume_mixtures,
-        include_suff_stats ? (base + L.offset_volume_suff_stats) : nullptr);
+        include_suff_stats ? (base + L.offset_volume_suff_stats) : nullptr,
+        include_suff_stats ? (base + L.offset_volume_spatial_stats) : nullptr);
 
     return L.total_size;
 }

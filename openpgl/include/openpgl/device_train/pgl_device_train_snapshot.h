@@ -213,6 +213,28 @@ OPENPGL_DEVICE_INLINE void em_store_mixture(const pgl_device_field_header* hdr,
 }
 
 /* ---------------------------------------------------------------------- */
+/* Spatial-stats pointer math + load / store                              */
+/* ---------------------------------------------------------------------- */
+
+OPENPGL_DEVICE_INLINE pgl_device_spatial_stats* snapshot_spatial_stats_at(
+    uint8_t* buffer,
+    uint32_t section_offset,
+    uint32_t leaf_idx)
+{
+    return reinterpret_cast<pgl_device_spatial_stats*>(
+        buffer + section_offset + leaf_idx * (uint32_t)sizeof(pgl_device_spatial_stats));
+}
+
+OPENPGL_DEVICE_INLINE const pgl_device_spatial_stats* snapshot_spatial_stats_at(
+    const uint8_t* buffer,
+    uint32_t section_offset,
+    uint32_t leaf_idx)
+{
+    return reinterpret_cast<const pgl_device_spatial_stats*>(
+        buffer + section_offset + leaf_idx * (uint32_t)sizeof(pgl_device_spatial_stats));
+}
+
+/* ---------------------------------------------------------------------- */
 /* Per-leaf sufficient-stats load / store                                 */
 /* ---------------------------------------------------------------------- */
 
