@@ -351,6 +351,247 @@ OPENPGL_DEVICE_INLINE bool chi_square_update_sample(ChiSquareStats* stats,
     return true;
 }
 
+/* ---------------------------------------------------------------------- */
+/* SplitComponent                                                         */
+/* ---------------------------------------------------------------------- */
+
+/**
+ * Result of trying to split one mixture lobe.
+ *
+ *   ok:                  true if the split fired; false if kappa hit
+ *                        the safety cap (OPENPGL_MAX_KAPPA * 0.9) or
+ *                        the per-lobe covariance was degenerate AND
+ *                        the lobe carries fewer than 2 assigned
+ *                        samples. Caller skips the lobe and moves on.
+ *   new_lobe_idx:        slot the new (right) lobe was written into
+ *                        (always `M->num_components` pre-split, which
+ *                        is post-increment to num_components-1).
+ *   eigen_value_split:   `D` from the CPU code; used by some callers
+ *                        for diagnostics.
+ */
+struct ChiSquareSplitResult
+{
+    bool ok;
+    uint32_t new_lobe_idx;
+    float eigen_value_split;
+};
+
+/**
+ * Map a 2D tangent-plane coordinate back to a 3D direction on the unit
+ * sphere. Mirrors CPU `Map2DTo3D<...>` with `#define OPENPGL_USE_LOGMAP`
+ * (the CPU default):
+ *
+ *   len  = sqrt(x² + y²)
+ *   sinc = sin(len) / len
+ *   z    = cos(len)
+ *   (x', y') = (x, y) * sinc       when len > 0; (0, 0) otherwise
+ *
+ * Caller should ensure `len < pi` (the CPU code asserts).
+ */
+OPENPGL_DEVICE_INLINE vec3f log_map_2d_to_3d(float x, float y)
+{
+    const float len = sqrtf(x * x + y * y);
+    if (len > 0.f) {
+        const float sinc = sinf(len) / len;
+        return make_vec3f(x * sinc, y * sinc, cosf(len));
+    }
+    return make_vec3f(0.f, 0.f, 1.f);
+}
+
+/**
+ * Split one mixture lobe `idx` into two using the chi-square covariance
+ * eigen-decomposition. Mirrors CPU `SplitComponent` in
+ * VMMChiSquareComponentSplitter.h:526. On success:
+ *
+ *   - `M->lobes[idx]` is overwritten with the new "left" lobe.
+ *   - `M->lobes[new_lobe_idx]` is the new "right" lobe.
+ *   - Both lobes inherit the original's weight halved.
+ *   - Both lobes get a mean direction computed by:
+ *       split_mean ± (eigenVector0 * eigenValue0 * 0.5)  in 2D
+ *       → unit 3D via log_map_2d_to_3d
+ *       → world via frame_to_world around the original mean direction
+ *   - Both lobes' mean_cosine = original.meanCosine / |dot(orig_dir, new_dir)|,
+ *     clamped to KappaToMeanCosine(max_kappa). kappa rederived via
+ *     em_mean_cosine_to_kappa.
+ *   - M->num_components += 1.
+ *   - Per-lobe normalizations recomputed.
+ *
+ *   - `S` (the leaf's EM sufficient stats):
+ *       sumOfWeightedStats[idx]  /= 2, copied to new slot
+ *       sumOfWeightedDirections[idx]/new_slot reassigned from
+ *         (new_meanDir × new_meanCosine × halved_sumStats)
+ *       num_components += 1
+ *
+ *   - `stats` (the chi-square accumulators for this leaf):
+ *       both idx and new_lobe_idx slots are zeroed; new MC chi-square
+ *       estimates start fresh on the next E-step.
+ *
+ * `S` may be null if the caller doesn't carry suff_stats on this
+ * code path (early initial fits where stats are about to be fully
+ * cleared). The chi-square `stats` parameter is required.
+ */
+OPENPGL_DEVICE_INLINE ChiSquareSplitResult chi_square_split_component(
+    EmMixture* M,
+    EmStats* S,
+    ChiSquareStats* stats,
+    uint32_t idx,
+    float max_mean_cosine,
+    float max_kappa)
+{
+    ChiSquareSplitResult R;
+    R.ok = false;
+    R.new_lobe_idx = 0u;
+    R.eigen_value_split = 0.f;
+
+    if (M->lobes[idx].kappa >= max_kappa * 0.9f) {
+        return R;  /* safety cap — splitting an over-concentrated lobe
+                    * yields ill-conditioned children. */
+    }
+
+    /* Pull the chi-square accumulators for this lobe. */
+    const ChiSquareLobeStats& chi = stats->lobes[idx];
+    const float num_assigned = chi.sum_assigned_samples;
+    const float sum_w = chi.sum_weights;
+    const float inv_sum_w = sum_w > 0.f ? (1.f / sum_w) : 0.f;
+
+    /* 2D split mean is stored zero with OPENPGL_ZERO_MEAN. */
+    const float split_mean_x = chi.split_mean[0];
+    const float split_mean_y = chi.split_mean[1];
+
+    /* Covariance / sum_weights → true 2x2 covariance. */
+    const float c_xx = chi.split_covariance[0] * inv_sum_w;
+    const float c_yy = chi.split_covariance[1] * inv_sum_w;
+    const float c_xy = chi.split_covariance[2] * inv_sum_w;
+
+    /* 2x2 closed-form eigen-decomposition.
+     *   D  = sqrt((cxx - cyy)² + 4 * cxy²) / 2
+     *   λ₀ = (cxx + cyy) / 2 + D     (larger)
+     *   λ₁ = (cxx + cyy) / 2 - D
+     *   v₀ = (-cxy, cxx - λ₀)        (in the larger-eigenvalue direction) */
+    const float diff = c_xx - c_yy;
+    const float D = sqrtf(diff * diff + c_xy * c_xy * 4.f) * 0.5f;
+    const float lambda0 = (c_xx + c_yy) * 0.5f + D;
+    R.eigen_value_split = D;
+
+    float v0x = -c_xy;
+    float v0y = c_xx - lambda0;
+    const float v0_len = sqrtf(v0x * v0x + v0y * v0y);
+    if (v0_len > 0.f) {
+        const float inv = 1.f / v0_len;
+        v0x *= inv;
+        v0y *= inv;
+    }
+
+    /* Pull the lobe's current world-space mean direction; build a
+     * tangent-plane frame around it. */
+    const vec3f mean_dir = make_vec3f(M->lobes[idx].mean_direction[0],
+                                      M->lobes[idx].mean_direction[1],
+                                      M->lobes[idx].mean_direction[2]);
+    const float mean_cosine = M->lobes[idx].mean_cosine;
+
+    vec3f dx, dy, dz;
+    make_frame(mean_dir, &dx, &dy, &dz);
+
+    /* Default to halved weights + same mean direction (the "D too small"
+     * fallback). */
+    const float old_weight = M->lobes[idx].weight;
+    const float new_w0 = old_weight * 0.5f;
+    const float new_w1 = new_w0;
+    vec3f new_dir0 = mean_dir;
+    vec3f new_dir1 = mean_dir;
+    float new_mc0 = mean_cosine;
+    float new_mc1 = mean_cosine * mean_cosine;
+
+    if (D > 1e-8f) {
+        /* Place the two new lobes along the larger eigen-direction,
+         * offset by half the corresponding eigenvalue. */
+        const float off = lambda0 * 0.5f;
+        const float md0x_2d = split_mean_x + v0x * off;
+        const float md0y_2d = split_mean_y + v0y * off;
+        const float md1x_2d = split_mean_x - v0x * off;
+        const float md1y_2d = split_mean_y - v0y * off;
+
+        const vec3f local0 = log_map_2d_to_3d(md0x_2d, md0y_2d);
+        const vec3f local1 = log_map_2d_to_3d(md1x_2d, md1y_2d);
+
+        new_dir0 = frame_to_world(dx, dy, dz, local0);
+        new_dir1 = frame_to_world(dx, dy, dz, local1);
+
+        const float cos0 = mean_dir.x * new_dir0.x +
+                           mean_dir.y * new_dir0.y +
+                           mean_dir.z * new_dir0.z;
+        const float abs_cos0 = cos0 < 0.f ? -cos0 : cos0;
+        if (abs_cos0 > 0.f) {
+            new_mc0 = mean_cosine / abs_cos0;
+        }
+        if (new_mc0 > max_mean_cosine) new_mc0 = max_mean_cosine;
+        new_mc1 = new_mc0;
+    }
+    else if (num_assigned < 2.f) {
+        /* Degenerate covariance AND too few samples to safely split. */
+        return R;
+    }
+
+    /* Allocate the new (right) lobe slot at the end of the mixture. */
+    const uint32_t new_idx = M->num_components;
+    R.new_lobe_idx = new_idx;
+
+    /* Write the new lobes' state. _calculateNormalization equivalent
+     * runs at the end via em_recompute_normalizations. */
+    M->lobes[idx].weight = new_w0;
+    M->lobes[idx].mean_direction[0] = new_dir0.x;
+    M->lobes[idx].mean_direction[1] = new_dir0.y;
+    M->lobes[idx].mean_direction[2] = new_dir0.z;
+    M->lobes[idx].mean_cosine = new_mc0;
+    M->lobes[idx].kappa = em_mean_cosine_to_kappa(new_mc0);
+
+    M->lobes[new_idx].weight = new_w1;
+    M->lobes[new_idx].mean_direction[0] = new_dir1.x;
+    M->lobes[new_idx].mean_direction[1] = new_dir1.y;
+    M->lobes[new_idx].mean_direction[2] = new_dir1.z;
+    M->lobes[new_idx].mean_cosine = new_mc1;
+    M->lobes[new_idx].kappa = em_mean_cosine_to_kappa(new_mc1);
+    /* normalization + e_minus_2_kappa filled in by em_recompute below. */
+
+    M->num_components = new_idx + 1u;
+    em_recompute_normalizations(M);
+
+    /* SufficientStatistics::splitComponentsStats — split EM sum
+     * accumulators between the two new slots. */
+    if (S) {
+        const float old_sum_w = S->lobes[idx].sum_weight;
+        const float half_sum_w = old_sum_w * 0.5f;
+        S->lobes[idx].sum_weight = half_sum_w;
+        S->lobes[idx].sum_dir[0] = new_dir0.x * new_mc0 * half_sum_w;
+        S->lobes[idx].sum_dir[1] = new_dir0.y * new_mc0 * half_sum_w;
+        S->lobes[idx].sum_dir[2] = new_dir0.z * new_mc0 * half_sum_w;
+        S->lobes[new_idx].sum_weight = half_sum_w;
+        S->lobes[new_idx].sum_dir[0] = new_dir1.x * new_mc1 * half_sum_w;
+        S->lobes[new_idx].sum_dir[1] = new_dir1.y * new_mc1 * half_sum_w;
+        S->lobes[new_idx].sum_dir[2] = new_dir1.z * new_mc1 * half_sum_w;
+        S->num_components = new_idx + 1u;
+    }
+
+    /* Zero both lobes' chi-square accumulators — they're fresh
+     * components from the next E-step's perspective. */
+    ChiSquareLobeStats* L0 = &stats->lobes[idx];
+    ChiSquareLobeStats* L1 = &stats->lobes[new_idx];
+    L0->chi_square_est = 0.f;
+    L0->split_mean[0] = 0.f;
+    L0->split_mean[1] = 0.f;
+    L0->split_covariance[0] = 0.f;
+    L0->split_covariance[1] = 0.f;
+    L0->split_covariance[2] = 0.f;
+    L0->num_samples = 0.f;
+    L0->sum_weights = 0.f;
+    L0->sum_assigned_samples = 0.f;
+    *L1 = *L0;
+    stats->num_components = new_idx + 1u;
+
+    R.ok = true;
+    return R;
+}
+
 }  // namespace train
 }  // namespace device
 }  // namespace openpgl
