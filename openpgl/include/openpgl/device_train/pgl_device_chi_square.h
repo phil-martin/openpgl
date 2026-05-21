@@ -144,7 +144,16 @@ OPENPGL_DEVICE_INLINE void chi_square_stats_load(const pgl_device_field_header* 
     const pgl_device_chi_square_stats* src =
         snapshot_chi_square_stats_at(hdr, buffer, section_offset, leaf_idx);
     const pgl_device_chi_square_lobe_stats* lobes = snapshot_chi_square_lobe_stats(src);
-    s->num_components = src->num_components;
+    /* Defensive clamp: the CPU writer can leave num_components in a state
+     * that diverges from the mixture's count when ASMF has been running
+     * for many iterations on a real-Cycles Field. Cap to the wire-format
+     * max so the downstream merger/split code stays in-bounds even if the
+     * loaded value was corrupt. */
+    uint32_t nc = src->num_components;
+    if (nc > (uint32_t)PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS) {
+        nc = (uint32_t)PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS;
+    }
+    s->num_components = nc;
     for (uint32_t k = 0; k < (uint32_t)PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS; ++k) {
         s->lobes[k].chi_square_est       = lobes[k].chi_square_est;
         s->lobes[k].split_mean[0]        = lobes[k].split_mean[0];

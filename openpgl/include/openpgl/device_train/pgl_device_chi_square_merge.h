@@ -453,6 +453,14 @@ OPENPGL_DEVICE_INLINE void merge_components_chi_square_stats(
     float weight_k, vec3f mean_k)
 {
     if (idxI == idxJ) return;
+    /* Defensive: the snapshot writer's chi-square `num_components` and the
+     * mixture's can drift on real-Cycles data that's been touched by the
+     * CPU's ASMF across many iterations. Validate before using it as an
+     * index. */
+    if (stats->num_components == 0u) return;
+    if (stats->num_components > (uint32_t)PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS) {
+        stats->num_components = (uint32_t)PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS;
+    }
     const uint32_t last = stats->num_components - 1u;
 
     /* Project the pre-merge mean directions into the merged frame. */
