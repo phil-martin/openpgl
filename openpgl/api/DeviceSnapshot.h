@@ -52,6 +52,14 @@ inline uint32_t spatialStatsBytes()
     return uint32_t(sizeof(pgl_device_spatial_stats));
 }
 
+/// Bytes per per-leaf chi-square record (header + 32 lobe stats).
+inline uint32_t chiSquareStatsBytes()
+{
+    return uint32_t(sizeof(pgl_device_chi_square_stats) +
+                    PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS *
+                        sizeof(pgl_device_chi_square_lobe_stats));
+}
+
 /// Layout descriptor: the offsets and sizes of every section in the buffer
 /// for a given (num_surface_nodes, num_volume_nodes, num_surface_leaves,
 /// num_volume_leaves) combination.
@@ -81,6 +89,10 @@ struct Layout
     /// v1.1 — zero if not included in this snapshot.
     uint32_t offset_surface_spatial_stats;
     uint32_t offset_volume_spatial_stats;
+
+    /// v1.2 — zero if not included in this snapshot.
+    uint32_t offset_surface_chi_square_stats;
+    uint32_t offset_volume_chi_square_stats;
 
     uint32_t total_size;
 };
@@ -143,12 +155,23 @@ inline Layout computeLayout(uint32_t numSurfaceNodes,
         L.offset_volume_spatial_stats = off;
         off += numVolumeLeaves * spatBytes;
         off = alignUp(off, A);
+
+        const uint32_t chiBytes = chiSquareStatsBytes();
+        L.offset_surface_chi_square_stats = off;
+        off += numSurfaceLeaves * chiBytes;
+        off = alignUp(off, A);
+
+        L.offset_volume_chi_square_stats = off;
+        off += numVolumeLeaves * chiBytes;
+        off = alignUp(off, A);
     }
     else {
         L.offset_surface_suff_stats = 0u;
         L.offset_volume_suff_stats = 0u;
         L.offset_surface_spatial_stats = 0u;
         L.offset_volume_spatial_stats = 0u;
+        L.offset_surface_chi_square_stats = 0u;
+        L.offset_volume_chi_square_stats = 0u;
     }
 
     L.total_size = off;
@@ -183,6 +206,17 @@ inline pgl_device_spatial_stats* spatialStatsAt(uint8_t* base, uint32_t i)
 {
     return reinterpret_cast<pgl_device_spatial_stats*>(
         base + i * spatialStatsBytes());
+}
+
+inline pgl_device_chi_square_stats* chiSquareStatsAt(uint8_t* base, uint32_t i)
+{
+    return reinterpret_cast<pgl_device_chi_square_stats*>(
+        base + i * chiSquareStatsBytes());
+}
+
+inline pgl_device_chi_square_lobe_stats* chiSquareLobeStatsOf(pgl_device_chi_square_stats* s)
+{
+    return reinterpret_cast<pgl_device_chi_square_lobe_stats*>(s + 1);
 }
 
 /// Flatten a PAVMM mixture's SoA `embree::vfloat<VecSize>` storage into the
@@ -259,6 +293,47 @@ inline void writeSpatialStats(const TSampleStats& s, pgl_device_spatial_stats* o
     out->pad[0] = out->pad[1] = out->pad[2] = 0u;
 }
 
+/// Flatten one CPU `ComponentSplitStatistics` instance (SoA per-lane
+/// vectors) into the device's AoS `pgl_device_chi_square_stats` +
+/// per-lobe stats array. Mirrors `writeSuffStats` structurally:
+/// always writes `MaxComp` lobe entries; unused slots get zero
+/// accumulators.
+template <typename TSplitStats, int VecSize, int MaxComp>
+inline void writeChiSquareStats(const TSplitStats& s,
+                                pgl_device_chi_square_stats* outHeader)
+{
+    outHeader->num_components = uint32_t(s.numComponents);
+    outHeader->pad[0] = outHeader->pad[1] = outHeader->pad[2] = 0u;
+
+    pgl_device_chi_square_lobe_stats* lobes = chiSquareLobeStatsOf(outHeader);
+    for (int k = 0; k < MaxComp; ++k) {
+        lobes[k].chi_square_est = 0.f;
+        lobes[k].split_mean[0] = 0.f;
+        lobes[k].split_mean[1] = 0.f;
+        lobes[k].split_covariance[0] = 0.f;
+        lobes[k].split_covariance[1] = 0.f;
+        lobes[k].split_covariance[2] = 0.f;
+        lobes[k].num_samples = 0.f;
+        lobes[k].sum_weights = 0.f;
+        lobes[k].sum_assigned_samples = 0.f;
+    }
+
+    const int K = int(s.numComponents);
+    for (int k = 0; k < K; ++k) {
+        const int vec  = k / VecSize;
+        const int lane = k % VecSize;
+        lobes[k].chi_square_est        = s.chiSquareMCEstimates[vec][lane];
+        lobes[k].split_mean[0]         = s.splitMeans[vec].x[lane];
+        lobes[k].split_mean[1]         = s.splitMeans[vec].y[lane];
+        lobes[k].split_covariance[0]   = s.splitWeightedSampleCovariances[vec].x[lane];
+        lobes[k].split_covariance[1]   = s.splitWeightedSampleCovariances[vec].y[lane];
+        lobes[k].split_covariance[2]   = s.splitWeightedSampleCovariances[vec].z[lane];
+        lobes[k].num_samples           = s.numSamples[vec][lane];
+        lobes[k].sum_weights           = s.sumWeights[vec][lane];
+        lobes[k].sum_assigned_samples  = s.sumAssignedSamples[vec][lane];
+    }
+}
+
 /// Flatten one CPU `SufficientStatistics` instance (SoA per-lane vectors)
 /// into the device's AoS `pgl_device_pavmm_suff_stats` + lobe-stats array.
 /// Always writes `MaxComp` lobe entries; unused slots get zero
@@ -307,7 +382,8 @@ inline void writeFieldHalf(const TField& field,
                            pgl_device_leaf_meta*   leafMetaOut,
                            uint8_t*                mixturesOut,
                            uint8_t*                suffStatsOut = nullptr,
-                           uint8_t*                spatialStatsOut = nullptr)
+                           uint8_t*                spatialStatsOut = nullptr,
+                           uint8_t*                chiSquareStatsOut = nullptr)
 {
     /* Tree topology — KDNode and pgl_device_kdtree_node are bit-identical
      * (and the size assertion in the header enforces that), so a memcpy
@@ -359,6 +435,17 @@ inline void writeFieldHalf(const TField& field,
         if (spatialStatsOut) {
             writeSpatialStats(r.sampleStatistics,
                               spatialStatsAt(spatialStatsOut, uint32_t(i)));
+        }
+
+        if (chiSquareStatsOut) {
+            constexpr int kVecSize =
+                std::remove_reference<decltype(r.distribution)>::type::VectorSize;
+            constexpr int kMaxComp =
+                std::remove_reference<decltype(r.distribution)>::type::MaxComponents;
+            writeChiSquareStats<decltype(r.trainingStatistics.splittingStatistics),
+                                kVecSize, kMaxComp>(
+                r.trainingStatistics.splittingStatistics,
+                chiSquareStatsAt(chiSquareStatsOut, uint32_t(i)));
         }
     }
 }
@@ -452,12 +539,14 @@ inline size_t writeSnapshot(const TField& surface,
     hdr->offset_volume_mixtures      = L.offset_volume_mixtures;
     hdr->total_size                  = L.total_size;
 
-    /* v1.1: zero when omitted so v1.1 consumers know to fall back to a
-     * cleared EmStats per leaf. */
-    hdr->offset_surface_suff_stats     = L.offset_surface_suff_stats;
-    hdr->offset_volume_suff_stats      = L.offset_volume_suff_stats;
-    hdr->offset_surface_spatial_stats  = L.offset_surface_spatial_stats;
-    hdr->offset_volume_spatial_stats   = L.offset_volume_spatial_stats;
+    /* v1.1 / v1.2: zero when omitted so v1.x consumers know to fall
+     * back to cleared trainer-state per leaf. */
+    hdr->offset_surface_suff_stats        = L.offset_surface_suff_stats;
+    hdr->offset_volume_suff_stats         = L.offset_volume_suff_stats;
+    hdr->offset_surface_spatial_stats     = L.offset_surface_spatial_stats;
+    hdr->offset_volume_spatial_stats      = L.offset_volume_spatial_stats;
+    hdr->offset_surface_chi_square_stats  = L.offset_surface_chi_square_stats;
+    hdr->offset_volume_chi_square_stats   = L.offset_volume_chi_square_stats;
 
     uint8_t* base = reinterpret_cast<uint8_t*>(buffer);
     writeFieldHalf(
@@ -466,14 +555,16 @@ inline size_t writeSnapshot(const TField& surface,
         reinterpret_cast<pgl_device_leaf_meta*>  (base + L.offset_surface_leaf_meta),
         base + L.offset_surface_mixtures,
         include_suff_stats ? (base + L.offset_surface_suff_stats) : nullptr,
-        include_suff_stats ? (base + L.offset_surface_spatial_stats) : nullptr);
+        include_suff_stats ? (base + L.offset_surface_spatial_stats) : nullptr,
+        include_suff_stats ? (base + L.offset_surface_chi_square_stats) : nullptr);
     writeFieldHalf(
         volume,
         reinterpret_cast<pgl_device_kdtree_node*>(base + L.offset_volume_kdtree_nodes),
         reinterpret_cast<pgl_device_leaf_meta*>  (base + L.offset_volume_leaf_meta),
         base + L.offset_volume_mixtures,
         include_suff_stats ? (base + L.offset_volume_suff_stats) : nullptr,
-        include_suff_stats ? (base + L.offset_volume_spatial_stats) : nullptr);
+        include_suff_stats ? (base + L.offset_volume_spatial_stats) : nullptr,
+        include_suff_stats ? (base + L.offset_volume_chi_square_stats) : nullptr);
 
     return L.total_size;
 }

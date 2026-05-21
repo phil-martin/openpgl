@@ -154,6 +154,18 @@ typedef struct pgl_device_field_header
      *  when a leaf has accumulated enough samples to subdivide. */
     uint32_t offset_surface_spatial_stats;
     uint32_t offset_volume_spatial_stats;
+
+    /** v1.2 chi-square mixture-split sections. Per-leaf accumulators
+     *  used by the M9.4 ASMF port to drive lobe-level split decisions.
+     *  Mirrors CPU `Region::trainingStatistics.splittingStatistics`.
+     *  Zero on v1 / v1.1 writers; non-zero only when the device
+     *  trainer requests chi-square persistence. Header grows from
+     *  128 → 144 bytes (the v1.x fields stay at their original
+     *  offsets, so v1 and v1.1 consumers walk the buffer identically). */
+    uint32_t offset_surface_chi_square_stats;
+    uint32_t offset_volume_chi_square_stats;
+
+    uint32_t reserved[2];
 } pgl_device_field_header;
 
 /* ---------------------------------------------------------------------- */
@@ -335,13 +347,80 @@ typedef struct pgl_device_spatial_stats
     uint32_t pad[3];
 } pgl_device_spatial_stats;
 
+/**
+ * Per-lobe chi-square accumulator record (40 bytes). One per active
+ * lobe per leaf. Mirrors the per-lane projection of the CPU
+ * `ComponentSplitStatistics` SoA arrays
+ * (`chiSquareMCEstimates`, `splitMeans`,
+ *  `splitWeightedSampleCovariances`, `numSamples`, `sumWeights`,
+ *  `sumAssignedSamples`) for a single component.
+ *
+ * The ASMF (chi-square) driver uses these to identify lobes that
+ * are poorly fitting the underlying distribution (`chi_square_est`
+ * above the splitting threshold) and to compute the eigen-direction
+ * along which to split them (via the covariance matrix).
+ *
+ *   chi_square_est:        running Monte Carlo estimate of the lobe's
+ *                          chi-square divergence from the empirical
+ *                          per-sample distribution. CPU updates this
+ *                          via an incremental mean
+ *                          (mc += (sample_chi - mc) / num_samples).
+ *   split_mean[2]:         per-lobe 2D mean in the lobe's local
+ *                          tangent-plane frame (zero with
+ *                          OPENPGL_ZERO_MEAN — the CPU's default).
+ *   split_covariance[3]:   symmetric 2x2 covariance matrix stored as
+ *                          (xx, yy, xy). Eigen-decomposed at split
+ *                          time to pick the split direction.
+ *   num_samples:           count of samples that contributed (a float
+ *                          per CPU's incremental-mean math).
+ *   sum_weights:           sum of (softAssign * sample.weight) over
+ *                          contributing samples; the normaliser for
+ *                          the covariance accumulators.
+ *   sum_assigned_samples:  sum of softAssign for this lobe across
+ *                          samples — used by SplitComponent's "is
+ *                          there enough mass to safely split" check.
+ */
+typedef struct pgl_device_chi_square_lobe_stats
+{
+    float chi_square_est;
+    float split_mean[2];
+    float split_covariance[3];
+    float num_samples;
+    float sum_weights;
+    float sum_assigned_samples;
+    uint32_t pad;  /* align record to 40 bytes (matches PAVMM lobe) */
+} pgl_device_chi_square_lobe_stats;
+
+/**
+ * Per-leaf chi-square stats header (16 bytes) + inline per-lobe
+ * accumulators.
+ *
+ * Total bytes per leaf: 16 + 32 * 40 = 1296 bytes (matches PAVMM
+ * mixture record size by coincidence — different content, same
+ * allocation footprint).
+ *
+ *   num_components: same as the corresponding mixture's num_components
+ *                   (kept here too so a stale stats section is
+ *                   detectable).
+ */
+typedef struct pgl_device_chi_square_stats
+{
+    uint32_t num_components;
+    uint32_t pad[3];
+    /* pgl_device_chi_square_lobe_stats lobes[max_components]; */
+} pgl_device_chi_square_stats;
+
 /* ---------------------------------------------------------------------- */
 /* Compile-time layout checks                                              */
 /* ---------------------------------------------------------------------- */
 
 #if defined(__cplusplus) && (__cplusplus >= 201103L)
-static_assert(sizeof(pgl_device_field_header) == 128,
-              "pgl_device_field_header must be exactly 128 bytes");
+/* Header grew from 128 → 144 bytes when the v1.2 chi-square offsets
+ * landed. v1.x field offsets are unchanged so consumers walk the
+ * buffer identically; only the static_assert moves with the header
+ * size. */
+static_assert(sizeof(pgl_device_field_header) == 144,
+              "pgl_device_field_header must be exactly 144 bytes");
 static_assert(sizeof(pgl_device_kdtree_node) == 8,
               "pgl_device_kdtree_node must be exactly 8 bytes");
 static_assert(sizeof(pgl_device_leaf_meta) == 32,
@@ -356,6 +435,10 @@ static_assert(sizeof(pgl_device_pavmm_suff_stats) == 32,
               "pgl_device_pavmm_suff_stats must be exactly 32 bytes");
 static_assert(sizeof(pgl_device_spatial_stats) == 64,
               "pgl_device_spatial_stats must be exactly 64 bytes");
+static_assert(sizeof(pgl_device_chi_square_lobe_stats) == 40,
+              "pgl_device_chi_square_lobe_stats must be exactly 40 bytes");
+static_assert(sizeof(pgl_device_chi_square_stats) == 16,
+              "pgl_device_chi_square_stats must be exactly 16 bytes");
 #endif
 
 #ifdef __cplusplus
