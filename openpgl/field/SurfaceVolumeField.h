@@ -253,6 +253,12 @@ public:
             includeSuffStats);
     }
 
+    bool adoptDeviceTrainedState(const void* buffer, size_t bufferSize) override
+    {
+        return adoptDeviceTrainedStateImpl(
+            SnapshotDispatch<DirectionalDistribution>{}, buffer, bufferSize);
+    }
+
 private:
     /* Compile-time dispatch tag for the snapshot writers. Specialise for
      * the PAVMM mixture type (covers both parallax-aware VMM and plain
@@ -290,6 +296,25 @@ private:
         return openpgl::device_snapshot::writeSnapshot<FieldType, P>(
             m_surfaceField, m_volumeField, buffer, bufferSize,
             includeSuffStats);
+    }
+
+    /* AdoptDeviceTrainedState dispatch: the empty default returns false
+     * (unsupported distribution); the PAVMM specialisation reads the
+     * v1.2 buffer back into the live Field's regions. */
+    template <typename TDist>
+    bool adoptDeviceTrainedStateImpl(SnapshotDispatch<TDist>,
+                                     const void*, size_t)
+    {
+        return false;
+    }
+
+    template <int V, int M, bool P>
+    bool adoptDeviceTrainedStateImpl(
+        SnapshotDispatch<openpgl::ParallaxAwareVonMisesFisherMixture<V, M, P>>,
+        const void* buffer, size_t bufferSize)
+    {
+        return openpgl::device_snapshot::adoptDeviceTrainedState<FieldType>(
+            m_surfaceField, m_volumeField, buffer, bufferSize);
     }
 
 private:

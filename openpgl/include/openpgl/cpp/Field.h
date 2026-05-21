@@ -94,6 +94,14 @@ struct Field
     size_t DeviceSnapshotWrite(void* buffer, size_t bufferSize, bool includeSuffStats) const;
 
     /**
+     * @brief Inverse of @ref DeviceSnapshotWrite — reads a v1.x device
+     * snapshot back into this field's per-leaf state. Returns true on
+     * success, false on header mismatch / undersized buffer / leaf-count
+     * mismatch with the live field.
+     */
+    bool AdoptDeviceTrainedState(const void* buffer, size_t bufferSize);
+
+    /**
      * @brief Sets the bounding box of the scenes.
      *
      * Sets the bounding box of the scene. This bounding box is used as
@@ -224,6 +232,12 @@ OPENPGL_INLINE size_t Field::DeviceSnapshotWrite(void* buffer, size_t bufferSize
     OPENPGL_ASSERT(m_fieldHandle);
     return pglFieldDeviceSnapshotWriteEx(m_fieldHandle, buffer, bufferSize,
                                          includeSuffStats ? 1 : 0);
+}
+
+OPENPGL_INLINE bool Field::AdoptDeviceTrainedState(const void* buffer, size_t bufferSize)
+{
+    OPENPGL_ASSERT(m_fieldHandle);
+    return pglFieldAdoptDeviceTrainedState(m_fieldHandle, buffer, bufferSize) != 0;
 }
 
 OPENPGL_INLINE size_t Field::GetIteration() const

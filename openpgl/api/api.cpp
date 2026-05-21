@@ -170,6 +170,15 @@ extern "C" OPENPGL_DLLEXPORT size_t pglFieldDeviceSnapshotWriteEx(PGLField field
 }
 OPENPGL_CATCH_END(0)
 
+extern "C" OPENPGL_DLLEXPORT int pglFieldAdoptDeviceTrainedState(PGLField field, const void* buffer, size_t bufferSize)OPENPGL_CATCH_BEGIN
+{
+    THROW_IF_NULL_OBJECT(field);
+    if (!buffer)
+        return 0;
+    return ((IGuidingField *)field)->adoptDeviceTrainedState(buffer, bufferSize) ? 1 : 0;
+}
+OPENPGL_CATCH_END(0)
+
 extern "C" OPENPGL_DLLEXPORT size_t pglFieldGetIteration(PGLField field)OPENPGL_CATCH_BEGIN
 {
     auto *gField = (IGuidingField *)field;

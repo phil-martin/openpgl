@@ -91,5 +91,19 @@ struct ISurfaceVolumeField
         (void)includeSuffStats;
         return 0;
     }
+
+    /// @brief Read a v1.2 device snapshot back into this field's per-leaf
+    /// state. Inverse of @ref deviceSnapshotWrite — the M9.5 device
+    /// trainer mutates the wire-format buffer on the device side, then
+    /// the host calls this to land those mutations into the live CPU
+    /// Field. Returns true on success, false if the buffer fails the
+    /// header check or its leaf counts don't match this field (tree-
+    /// mutation handling is a follow-up).
+    virtual bool adoptDeviceTrainedState(const void* buffer, size_t bufferSize)
+    {
+        (void)buffer;
+        (void)bufferSize;
+        return false;
+    }
 };
 }

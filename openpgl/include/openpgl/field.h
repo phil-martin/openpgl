@@ -94,6 +94,13 @@ OPENPGL_CORE_INTERFACE size_t pglFieldDeviceSnapshotSizeEx(PGLField field, int i
 /// `includeSuffStats`.
 OPENPGL_CORE_INTERFACE size_t pglFieldDeviceSnapshotWriteEx(PGLField field, void* buffer, size_t bufferSize, int includeSuffStats);
 
+/// Inverse of `pglFieldDeviceSnapshotWrite[Ex]` — reads a v1.x device
+/// snapshot back into the live `Field`'s per-leaf state. Used by the
+/// M9.5 device trainer to land device-side mutations back into the host
+/// Field. Returns 1 on success, 0 on failure (bad magic/version,
+/// undersized buffer, leaf-count mismatch with the live field).
+OPENPGL_CORE_INTERFACE int pglFieldAdoptDeviceTrainedState(PGLField field, const void* buffer, size_t bufferSize);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

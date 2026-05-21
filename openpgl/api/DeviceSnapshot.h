@@ -466,6 +466,266 @@ inline size_t snapshotSize(const TField& surface, const TField& volume,
     return L.total_size;
 }
 
+/* ====================================================================== */
+/*  Readers: inverse of the above writers, for Field::AdoptDeviceTrainedState. */
+/* ====================================================================== */
+
+/// Read one AoS lobe-stats record into the CPU SoA `SufficientStatistics`.
+/// Inverse of `writeSuffStats`.
+template <typename TSuffStats, int VecSize, int MaxComp>
+inline void readSuffStats(const pgl_device_pavmm_suff_stats* inHeader,
+                          TSuffStats& s)
+{
+    s.numComponents = inHeader->num_components;
+    s.numSamples = inHeader->num_samples;
+    s.overallNumSamples = inHeader->overall_num_samples;
+    s.sumWeights = inHeader->sum_weights;
+    s.normalized = (inHeader->normalized != 0u);
+
+    /* Zero everything first so unused-slot SoA lanes are clean. */
+    const int kNumVectors = (MaxComp + (VecSize - 1)) / VecSize;
+    for (int i = 0; i < kNumVectors; ++i) {
+        for (int j = 0; j < VecSize; ++j) {
+            s.sumOfWeightedDirections[i].x[j] = 0.f;
+            s.sumOfWeightedDirections[i].y[j] = 0.f;
+            s.sumOfWeightedDirections[i].z[j] = 0.f;
+            s.sumOfWeightedStats[i][j] = 0.f;
+            s.sumOfDistanceWeightes[i][j] = 0.f;
+        }
+    }
+
+    const pgl_device_pavmm_lobe_stats* lobes = lobeStatsOf(
+        const_cast<pgl_device_pavmm_suff_stats*>(inHeader));
+    for (uint32_t k = 0; k < inHeader->num_components; ++k) {
+        const int vec  = k / VecSize;
+        const int lane = k % VecSize;
+        s.sumOfWeightedDirections[vec].x[lane] = lobes[k].sum_dir[0];
+        s.sumOfWeightedDirections[vec].y[lane] = lobes[k].sum_dir[1];
+        s.sumOfWeightedDirections[vec].z[lane] = lobes[k].sum_dir[2];
+        s.sumOfWeightedStats[vec][lane] = lobes[k].sum_weight;
+    }
+}
+
+/// Inverse of `writeChiSquareStats`. Writes back into the CPU SoA
+/// `ComponentSplitStatistics`.
+template <typename TSplitStats, int VecSize, int MaxComp>
+inline void readChiSquareStats(const pgl_device_chi_square_stats* inHeader,
+                               TSplitStats& s)
+{
+    s.numComponents = inHeader->num_components;
+
+    const int kNumVectors = (MaxComp + (VecSize - 1)) / VecSize;
+    for (int i = 0; i < kNumVectors; ++i) {
+        for (int j = 0; j < VecSize; ++j) {
+            s.chiSquareMCEstimates[i][j] = 0.f;
+            s.splitMeans[i].x[j] = 0.f;
+            s.splitMeans[i].y[j] = 0.f;
+            s.splitWeightedSampleCovariances[i].x[j] = 0.f;
+            s.splitWeightedSampleCovariances[i].y[j] = 0.f;
+            s.splitWeightedSampleCovariances[i].z[j] = 0.f;
+            s.numSamples[i][j] = 0.f;
+            s.sumWeights[i][j] = 0.f;
+            s.sumAssignedSamples[i][j] = 0.f;
+        }
+    }
+
+    const pgl_device_chi_square_lobe_stats* lobes = chiSquareLobeStatsOf(
+        const_cast<pgl_device_chi_square_stats*>(inHeader));
+    for (uint32_t k = 0; k < inHeader->num_components; ++k) {
+        const int vec  = k / VecSize;
+        const int lane = k % VecSize;
+        s.chiSquareMCEstimates[vec][lane] = lobes[k].chi_square_est;
+        s.splitMeans[vec].x[lane] = lobes[k].split_mean[0];
+        s.splitMeans[vec].y[lane] = lobes[k].split_mean[1];
+        s.splitWeightedSampleCovariances[vec].x[lane] = lobes[k].split_covariance[0];
+        s.splitWeightedSampleCovariances[vec].y[lane] = lobes[k].split_covariance[1];
+        s.splitWeightedSampleCovariances[vec].z[lane] = lobes[k].split_covariance[2];
+        s.numSamples[vec][lane] = lobes[k].num_samples;
+        s.sumWeights[vec][lane] = lobes[k].sum_weights;
+        s.sumAssignedSamples[vec][lane] = lobes[k].sum_assigned_samples;
+    }
+}
+
+/// Inverse of `writeSpatialStats`. Writes back into the CPU
+/// `SampleStatistics`.
+template <typename TSampleStats>
+inline void readSpatialStats(const pgl_device_spatial_stats* in,
+                             TSampleStats& s)
+{
+    s.mean.x = in->mean[0];
+    s.mean.y = in->mean[1];
+    s.mean.z = in->mean[2];
+    s.sampleVariance.x = in->sample_variance[0];
+    s.sampleVariance.y = in->sample_variance[1];
+    s.sampleVariance.z = in->sample_variance[2];
+    s.sampleBounds.lower.x = in->bounds_min[0];
+    s.sampleBounds.lower.y = in->bounds_min[1];
+    s.sampleBounds.lower.z = in->bounds_min[2];
+    s.sampleBounds.upper.x = in->bounds_max[0];
+    s.sampleBounds.upper.y = in->bounds_max[1];
+    s.sampleBounds.upper.z = in->bounds_max[2];
+    s.numSamples = in->num_samples;
+}
+
+/// Inverse of `writeMixture`: write AoS lobes from the snapshot back
+/// into the CPU SoA PAVMM mixture. Preserves the live mixture's
+/// `_pivotPosition` (lives in leaf_meta on the wire format) and
+/// `_distances` if the snapshot has parallax enabled.
+template <int VecSize, int MaxComp, bool UseParallax>
+inline void readMixture(
+    const pgl_device_pavmm_mixture* inHeader,
+    ParallaxAwareVonMisesFisherMixture<VecSize, MaxComp, UseParallax>& d)
+{
+    d._numComponents = size_t(inHeader->num_components);
+
+    /* Zero out everything to clean unused SoA lanes. */
+    const int kNumVectors = (MaxComp + (VecSize - 1)) / VecSize;
+    for (int i = 0; i < kNumVectors; ++i) {
+        for (int j = 0; j < VecSize; ++j) {
+            d._weights[i][j] = 0.f;
+            d._kappas[i][j] = 0.f;
+            d._meanDirections[i].x[j] = 0.f;
+            d._meanDirections[i].y[j] = 0.f;
+            d._meanDirections[i].z[j] = 1.f;
+            d._normalizations[i][j] = 1.f / (4.f * 3.14159265358979323846f);
+            d._eMinus2Kappa[i][j] = 1.f;
+            d._meanCosines[i][j] = 0.f;
+            d._distances[i][j] = 0.f;
+        }
+    }
+
+    const pgl_device_pavmm_lobe* lobes = lobesOf(
+        const_cast<pgl_device_pavmm_mixture*>(inHeader));
+    for (int k = 0; k < int(inHeader->num_components); ++k) {
+        const int vec  = k / VecSize;
+        const int lane = k % VecSize;
+        d._weights[vec][lane] = lobes[k].weight;
+        d._kappas[vec][lane] = lobes[k].kappa;
+        d._meanDirections[vec].x[lane] = lobes[k].mean_direction[0];
+        d._meanDirections[vec].y[lane] = lobes[k].mean_direction[1];
+        d._meanDirections[vec].z[lane] = lobes[k].mean_direction[2];
+        d._normalizations[vec][lane] = lobes[k].normalization;
+        d._eMinus2Kappa[vec][lane] = lobes[k].e_minus_2_kappa;
+        d._meanCosines[vec][lane] = lobes[k].mean_cosine;
+        if (UseParallax) {
+            d._distances[vec][lane] = lobes[k].distance;
+        }
+    }
+}
+
+/// Read one half (surface or volume) of a v1.2 snapshot back into the
+/// live `Field`'s region storage. Assumes the buffer's leaf count
+/// matches the field's current leaf count (tree-mutation support is
+/// a future addition); returns false if they differ.
+template <typename TField>
+inline bool readFieldHalf(TField& field,
+                          const pgl_device_field_header* hdr,
+                          const uint8_t* buffer,
+                          uint32_t numLeavesInBuf,
+                          uint32_t offsetLeafMeta,
+                          uint32_t offsetMixtures,
+                          uint32_t offsetSuffStats,
+                          uint32_t offsetSpatialStats,
+                          uint32_t offsetChiSquareStats)
+{
+    auto& regions = field.getRegionStorage();
+    if (regions.size() != size_t(numLeavesInBuf)) {
+        return false;
+    }
+    if (numLeavesInBuf == 0u) return true;
+
+    using RegionType = typename TField::RegionType;
+    using DirectionalDistribution = typename TField::DirectionalDistribution;
+
+    const pgl_device_leaf_meta* metas = reinterpret_cast<const pgl_device_leaf_meta*>(
+        buffer + offsetLeafMeta);
+    const uint8_t* mixtures_base = buffer + offsetMixtures;
+
+    for (uint32_t i = 0; i < numLeavesInBuf; ++i) {
+        /* Adopt leaf-meta. */
+        auto& r = const_cast<RegionType&>(regions[i].first);
+        r.valid = (metas[i].flags & PGL_DEVICE_LEAF_FLAG_READY) != 0u;
+
+        /* Adopt mixture. */
+        const pgl_device_pavmm_mixture* mix = reinterpret_cast<const pgl_device_pavmm_mixture*>(
+            mixtures_base + i * pavmmMixtureBytes());
+        readMixture<DirectionalDistribution::VectorSize,
+                    DirectionalDistribution::MaxComponents,
+                    DirectionalDistribution::ParallaxCompensation>(mix, r.distribution);
+        /* Restore pivot from leaf_meta. */
+        r.distribution._pivotPosition.x = metas[i].pivot_position[0];
+        r.distribution._pivotPosition.y = metas[i].pivot_position[1];
+        r.distribution._pivotPosition.z = metas[i].pivot_position[2];
+
+        /* Adopt trainer-state sections only if the buffer carries them. */
+        if (offsetSuffStats != 0u) {
+            const pgl_device_pavmm_suff_stats* suff =
+                reinterpret_cast<const pgl_device_pavmm_suff_stats*>(
+                    buffer + offsetSuffStats + i * pavmmSuffStatsBytes());
+            readSuffStats<decltype(r.trainingStatistics.sufficientStatistics),
+                          DirectionalDistribution::VectorSize,
+                          DirectionalDistribution::MaxComponents>(
+                suff, r.trainingStatistics.sufficientStatistics);
+        }
+        if (offsetSpatialStats != 0u) {
+            const pgl_device_spatial_stats* sp =
+                reinterpret_cast<const pgl_device_spatial_stats*>(
+                    buffer + offsetSpatialStats + i * spatialStatsBytes());
+            readSpatialStats(sp, r.sampleStatistics);
+        }
+        if (offsetChiSquareStats != 0u) {
+            const pgl_device_chi_square_stats* chi =
+                reinterpret_cast<const pgl_device_chi_square_stats*>(
+                    buffer + offsetChiSquareStats + i * chiSquareStatsBytes());
+            readChiSquareStats<decltype(r.trainingStatistics.splittingStatistics),
+                               DirectionalDistribution::VectorSize,
+                               DirectionalDistribution::MaxComponents>(
+                chi, r.trainingStatistics.splittingStatistics);
+        }
+    }
+    return true;
+}
+
+/// Read a full v1.2 snapshot back into a SurfaceVolumeField. Returns
+/// true on success, false if the buffer leaf counts don't match the
+/// field (tree mutation handling is a follow-up).
+template <typename TField>
+inline bool adoptDeviceTrainedState(TField& surface,
+                                    TField& volume,
+                                    const void* buffer,
+                                    size_t bufferSize)
+{
+    if (!buffer || bufferSize < sizeof(pgl_device_field_header)) return false;
+    const pgl_device_field_header* hdr =
+        reinterpret_cast<const pgl_device_field_header*>(buffer);
+    if (hdr->magic != PGL_DEVICE_FORMAT_MAGIC ||
+        hdr->version != PGL_DEVICE_FORMAT_VERSION) {
+        return false;
+    }
+    if (bufferSize < hdr->total_size) return false;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(buffer);
+
+    if (!readFieldHalf(surface, hdr, base,
+                       hdr->num_surface_leaves,
+                       hdr->offset_surface_leaf_meta,
+                       hdr->offset_surface_mixtures,
+                       hdr->offset_surface_suff_stats,
+                       hdr->offset_surface_spatial_stats,
+                       hdr->offset_surface_chi_square_stats)) {
+        return false;
+    }
+    if (!readFieldHalf(volume, hdr, base,
+                       hdr->num_volume_leaves,
+                       hdr->offset_volume_leaf_meta,
+                       hdr->offset_volume_mixtures,
+                       hdr->offset_volume_suff_stats,
+                       hdr->offset_volume_spatial_stats,
+                       hdr->offset_volume_chi_square_stats)) {
+        return false;
+    }
+    return true;
+}
+
 /// Top-level entry. Writes a full snapshot for a SurfaceVolumeField into
 /// `buffer`. Returns the number of bytes written, or 0 on error
 /// (insufficient buffer size, etc). When `include_suff_stats` is true,
