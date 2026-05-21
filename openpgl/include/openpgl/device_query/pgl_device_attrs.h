@@ -8,10 +8,17 @@
 #ifndef OPENPGL_DEVICE_ATTRS_H
 #define OPENPGL_DEVICE_ATTRS_H
 
-#if defined(__CUDA_ARCH__) || defined(__CUDACC__) || defined(__OPTIX__)
-#  define OPENPGL_DEVICE_INLINE __device__ __forceinline__
+#if defined(__CUDACC__) || defined(__OPTIX__)
+/* __host__ __device__ so the same function is callable from both
+ * host code (e.g. tests that prepare inputs on CPU before launching
+ * the kernel) and device code in the same .cu translation unit.
+ * The original `__device__`-only flavor broke host setup code that
+ * incidentally called the same helpers (em_default_config,
+ * em_kappa_to_mean_cosine, em_update_mixture CPU-branch reference
+ * runs). */
+#  define OPENPGL_DEVICE_INLINE __host__ __device__ __forceinline__
 #elif defined(__HIPCC__)
-#  define OPENPGL_DEVICE_INLINE __device__ __forceinline__
+#  define OPENPGL_DEVICE_INLINE __host__ __device__ __forceinline__
 #elif defined(SYCL_LANGUAGE_VERSION)
 #  define OPENPGL_DEVICE_INLINE [[clang::always_inline]] inline
 #elif defined(__METAL_VERSION__)
