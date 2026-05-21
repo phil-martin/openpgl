@@ -592,6 +592,77 @@ OPENPGL_DEVICE_INLINE ChiSquareSplitResult chi_square_split_component(
     return R;
 }
 
+/* ---------------------------------------------------------------------- */
+/* Threshold-driven split driver                                          */
+/* ---------------------------------------------------------------------- */
+
+/**
+ * Mirror of the CPU split loop in
+ * `AdaptiveSplitAndMergeFactory::update`:
+ *
+ *   splitComps = splittingStatistics.getSplitCandidates()  // sorted ↓
+ *   for c in splitComps:
+ *       if c.chiSquareEst > splittingThreshold AND vmm.numComponents < MaxComp:
+ *           splitter.SplitComponent(vmm, splitStats, suffStats, c.componentIndex)
+ *
+ * Returns the number of splits actually performed.
+ *
+ * Implementation notes:
+ *   - Snapshot the per-lobe chi-square value + index BEFORE we start
+ *     mutating the mixture. CPU getSplitCandidates does this via a
+ *     std::vector copy; here we copy into a local 32-slot array (K ≤ 32
+ *     so the cost is negligible).
+ *   - Sort descending. Bubble sort over ≤ 32 elements is fine.
+ *   - Walk the sorted list, fire splits until either the chi-square
+ *     drops below threshold or num_components hits the cap.
+ *   - `chi_square_split_component` zeros the chi-square stats of the
+ *     two new slots (target + new_lobe_idx), so a sorted-pre-split
+ *     copy of chi_square values stays usable across the loop.
+ */
+OPENPGL_DEVICE_INLINE uint32_t chi_square_perform_splits(
+    EmMixture* M,
+    EmStats* S,
+    ChiSquareStats* stats,
+    float splitting_threshold,
+    float max_mean_cosine,
+    float max_kappa)
+{
+    const uint32_t K0 = M->num_components;
+    if (K0 == 0u) return 0u;
+
+    uint32_t indices[PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS];
+    float chi_values[PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS];
+    for (uint32_t k = 0; k < K0; ++k) {
+        indices[k] = k;
+        chi_values[k] = stats->lobes[k].chi_square_est;
+    }
+
+    /* Descending bubble sort. Matches CPU std::sort with
+     * `a > b` comparator. K ≤ 32 → ≤ 496 comparisons. */
+    for (uint32_t i = 0; i + 1u < K0; ++i) {
+        for (uint32_t j = i + 1u; j < K0; ++j) {
+            if (chi_values[j] > chi_values[i]) {
+                const float tv = chi_values[i];
+                chi_values[i] = chi_values[j];
+                chi_values[j] = tv;
+                const uint32_t ti = indices[i];
+                indices[i] = indices[j];
+                indices[j] = ti;
+            }
+        }
+    }
+
+    uint32_t splits = 0u;
+    for (uint32_t i = 0; i < K0; ++i) {
+        if (chi_values[i] <= splitting_threshold) break;
+        if (M->num_components >= (uint32_t)PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS) break;
+        const ChiSquareSplitResult R = chi_square_split_component(
+            M, S, stats, indices[i], max_mean_cosine, max_kappa);
+        if (R.ok) ++splits;
+    }
+    return splits;
+}
+
 }  // namespace train
 }  // namespace device
 }  // namespace openpgl
