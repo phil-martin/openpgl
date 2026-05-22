@@ -628,14 +628,23 @@ OPENPGL_DEVICE_INLINE ChiSquareSplitResult chi_square_split_component(
  *     two new slots (target + new_lobe_idx), so a sorted-pre-split
  *     copy of chi_square values stays usable across the loop.
  */
+/**
+ * `out_mask` (optional, can be nullptr) — if non-null, set to a bitmask
+ * of all lobe indices that participated in a split (both the source lobe
+ * index and the new lobe index, for each successful split). Used by
+ * the iter 39 partialUpdateMixture call after the split sweep so the
+ * masked EM re-fit only refines the split lobes.
+ */
 OPENPGL_DEVICE_INLINE uint32_t chi_square_perform_splits(
     EmMixture* M,
     EmStats* S,
     ChiSquareStats* stats,
     float splitting_threshold,
     float max_mean_cosine,
-    float max_kappa)
+    float max_kappa,
+    PartialMask* out_mask = nullptr)
 {
+    if (out_mask) partial_mask_clear(out_mask);
     const uint32_t K0 = M->num_components;
     if (K0 == 0u) return 0u;
 
@@ -667,7 +676,13 @@ OPENPGL_DEVICE_INLINE uint32_t chi_square_perform_splits(
         if (M->num_components >= (uint32_t)PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS) break;
         const ChiSquareSplitResult R = chi_square_split_component(
             M, S, stats, indices[i], max_mean_cosine, max_kappa);
-        if (R.ok) ++splits;
+        if (R.ok) {
+            ++splits;
+            if (out_mask) {
+                partial_mask_set(out_mask, indices[i]);
+                partial_mask_set(out_mask, R.new_lobe_idx);
+            }
+        }
     }
     return splits;
 }

@@ -614,6 +614,123 @@ OPENPGL_DEVICE_INLINE void em_m_step(EmMixture* M,
 }
 
 /* ---------------------------------------------------------------------- */
+/* Partial (masked) M-step                                                */
+/* ---------------------------------------------------------------------- */
+
+/**
+ * Bitmask of lobes to update during a partial M-step. Bit k set ⇒ lobe k
+ * is updated; bit k clear ⇒ lobe k's parameters stay frozen.
+ *
+ * Mirrors CPU's `WeightedEMFactory::PartialFittingMask` (which is an
+ * `std::array<bool, MaxComponents>` internally). 32 bits cover the
+ * device's `PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS == 32` limit.
+ */
+using PartialMask = uint32_t;
+
+OPENPGL_DEVICE_INLINE void partial_mask_clear(PartialMask* m) { *m = 0u; }
+OPENPGL_DEVICE_INLINE void partial_mask_set(PartialMask* m, uint32_t k) { *m |= (1u << k); }
+OPENPGL_DEVICE_INLINE bool partial_mask_is_set(PartialMask m, uint32_t k) {
+    return (m & (1u << k)) != 0u;
+}
+
+/**
+ * Masked variant of `em_m_step_weights`. Only writes M->lobes[k].weight
+ * for k where mask bit set. Mirrors CPU `estimatePartialMAPWeights`. */
+OPENPGL_DEVICE_INLINE void em_partial_m_step_weights(EmMixture* M,
+                                                     PartialMask mask,
+                                                     const EmStats* current_stats,
+                                                     const EmStats* previous_stats,
+                                                     const EmConfig* cfg)
+{
+    const uint32_t K = M->num_components;
+    const float ns = current_stats->num_samples + previous_stats->num_samples;
+    const float denom = cfg->weight_prior * (float)K + ns;
+    const float inv_denom = denom > 0.f ? (1.f / denom) : 0.f;
+    for (uint32_t k = 0; k < K; ++k) {
+        if (!partial_mask_is_set(mask, k)) continue;
+        const float num = cfg->weight_prior +
+                          current_stats->lobes[k].sum_weight +
+                          previous_stats->lobes[k].sum_weight;
+        M->lobes[k].weight = num * inv_denom;
+    }
+}
+
+/**
+ * Masked variant of `em_m_step_mean_kappa`. Only writes
+ * mean_direction/mean_cosine/kappa for k where mask bit set. Mirrors
+ * CPU `estimatePartialMAPMeanDirectionAndConcentration`.
+ */
+OPENPGL_DEVICE_INLINE void em_partial_m_step_mean_kappa(EmMixture* M,
+                                                        PartialMask mask,
+                                                        const EmStats* current_stats,
+                                                        const EmStats* previous_stats,
+                                                        const EmConfig* cfg)
+{
+    const uint32_t K = M->num_components;
+    const float curr_n = current_stats->num_samples;
+    const float total_n = curr_n + previous_stats->num_samples;
+    const float overall_n = curr_n + previous_stats->overall_num_samples;
+    const float curr_weight = total_n > 0.f ? (curr_n / total_n) : 0.f;
+    const float prev_weight = 1.f - curr_weight;
+
+    for (uint32_t k = 0; k < K; ++k) {
+        if (!partial_mask_is_set(mask, k)) continue;
+
+        const float curr_sw = current_stats->lobes[k].sum_weight;
+        float curr_mx = 0.f, curr_my = 0.f, curr_mz = 0.f;
+        if (curr_sw > 0.f) {
+            const float inv = 1.f / curr_sw;
+            curr_mx = current_stats->lobes[k].sum_dir[0] * inv;
+            curr_my = current_stats->lobes[k].sum_dir[1] * inv;
+            curr_mz = current_stats->lobes[k].sum_dir[2] * inv;
+        }
+        const float prev_sw = previous_stats->lobes[k].sum_weight;
+        float prev_mx = 0.f, prev_my = 0.f, prev_mz = 0.f;
+        if (prev_sw > 0.f) {
+            const float inv = 1.f / prev_sw;
+            prev_mx = previous_stats->lobes[k].sum_dir[0] * inv;
+            prev_my = previous_stats->lobes[k].sum_dir[1] * inv;
+            prev_mz = previous_stats->lobes[k].sum_dir[2] * inv;
+        }
+        const float mx = curr_mx * curr_weight + prev_mx * prev_weight;
+        const float my = curr_my * curr_weight + prev_my * prev_weight;
+        const float mz = curr_mz * curr_weight + prev_mz * prev_weight;
+        float mean_cosine = sqrtf(mx * mx + my * my + mz * mz);
+
+        if (mean_cosine > 0.f) {
+            const float inv = 1.f / mean_cosine;
+            M->lobes[k].mean_direction[0] = mx * inv;
+            M->lobes[k].mean_direction[1] = my * inv;
+            M->lobes[k].mean_direction[2] = mz * inv;
+        }
+
+        const float partial_n = M->lobes[k].weight * overall_n;
+        const float mc_num = cfg->mean_cosine_prior * cfg->mean_cosine_prior_strength +
+                             mean_cosine * partial_n;
+        const float mc_denom = cfg->mean_cosine_prior_strength + partial_n;
+        if (mc_denom > 0.f) {
+            mean_cosine = mc_num / mc_denom;
+        }
+        if (mean_cosine > cfg->max_mean_cosine) {
+            mean_cosine = cfg->max_mean_cosine;
+        }
+        M->lobes[k].mean_cosine = mean_cosine;
+        M->lobes[k].kappa = em_mean_cosine_to_kappa(mean_cosine);
+    }
+}
+
+OPENPGL_DEVICE_INLINE void em_partial_m_step(EmMixture* M,
+                                             PartialMask mask,
+                                             const EmStats* current_stats,
+                                             const EmStats* previous_stats,
+                                             const EmConfig* cfg)
+{
+    em_partial_m_step_weights(M, mask, current_stats, previous_stats, cfg);
+    em_partial_m_step_mean_kappa(M, mask, current_stats, previous_stats, cfg);
+    em_recompute_normalizations(M);
+}
+
+/* ---------------------------------------------------------------------- */
 /* Top-level update loop                                                  */
 /* ---------------------------------------------------------------------- */
 
@@ -667,6 +784,86 @@ OPENPGL_DEVICE_INLINE uint32_t em_update_mixture(EmMixture* M,
 
         em_stats_normalize(&current_stats, current_stats.num_samples);
         em_m_step(M, &current_stats, previous_stats, cfg);
+        ++iter;
+
+        if (iter > 1u) {
+            const float diff = ll - prev_ll;
+            const float abs_diff = diff < 0.f ? -diff : diff;
+            const float rel = abs_diff * inv_prev_ll;
+            if (rel < cfg->convergence_threshold) {
+                converged = true;
+            }
+        }
+        prev_ll = ll;
+        const float abs_ll = ll < 0.f ? -ll : ll;
+        inv_prev_ll = abs_ll > 0.f ? (1.f / abs_ll) : 1.f;
+    }
+
+    em_stats_accumulate(previous_stats, &current_stats);
+
+    if (out_log_likelihood) {
+        *out_log_likelihood = prev_ll;
+    }
+    return iter;
+}
+
+/**
+ * Partial EM convergence loop. Mirrors CPU
+ * `WeightedEMFactory::partialUpdateMixture`:
+ *
+ *   currentStats = clearAll;
+ *   loop until converged or `max_em_iterations`:
+ *     ll = E-step(M, samples, &currentStats, &unassigned)
+ *     if unassigned > 0:
+ *       handle_unassigned(...)   // may add a new component;
+ *                                // CPU also marks it in the mask
+ *     normalize(&currentStats)
+ *     PARTIAL M-step(M, mask, &currentStats, previousStats, cfg)
+ *
+ *   previousStats += currentStats
+ *
+ * The E-step is FULL — samples can be assigned to any lobe. The M-step
+ * is masked: only lobes in `mask` get their parameters updated. Frozen
+ * lobes keep their pre-split state, preserving the responsibility
+ * structure that motivated the split.
+ *
+ * `mask` is passed by pointer so handle_unassigned can grow it when a
+ * new component is created for uncovered samples.
+ */
+OPENPGL_DEVICE_INLINE uint32_t em_partial_update_mixture(EmMixture* M,
+                                                         PartialMask* mask,
+                                                         EmStats* previous_stats,
+                                                         const EmSample* samples,
+                                                         uint32_t num_samples,
+                                                         const EmConfig* cfg,
+                                                         float* out_log_likelihood)
+{
+    EmStats current_stats;
+    em_stats_clear_all(&current_stats);
+
+    EmUnassigned unassigned;
+    em_unassigned_clear(&unassigned);
+
+    uint32_t iter = 0u;
+    bool converged = false;
+    float prev_ll = 0.f;
+    float inv_prev_ll = 1.f;
+
+    while (!converged && iter < cfg->max_em_iterations) {
+        const float ll = em_e_step(M, samples, num_samples, &current_stats, &unassigned);
+
+        if (unassigned.sum_weight > 0.f &&
+            current_stats.num_components < (uint32_t)PGL_DEVICE_FORMAT_MAX_PAVMM_COMPONENTS) {
+            em_handle_unassigned(M, &unassigned, &current_stats, previous_stats);
+            /* CPU marks the new component as part of the mask so the
+             * partial M-step actually writes it. */
+            if (M->num_components > 0u) {
+                partial_mask_set(mask, M->num_components - 1u);
+            }
+        }
+
+        em_stats_normalize(&current_stats, current_stats.num_samples);
+        em_partial_m_step(M, *mask, &current_stats, previous_stats, cfg);
         ++iter;
 
         if (iter > 1u) {
