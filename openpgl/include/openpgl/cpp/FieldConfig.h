@@ -55,6 +55,24 @@ struct FieldConfig
     void SetDebugArgFitRegions(const bool fitRegions);
 
     /**
+     * @brief Enables / disables stochastic K-nearest-neighbour lookup in
+     * the kdtree spatial structure. Default ON.
+     *
+     * When ON, `SurfaceSamplingDistribution::Init` consumes its
+     * `sample1D` argument to probabilistically pick among the K nearest
+     * regions to the query position (smoother PDFs across leaf
+     * boundaries). When OFF, Init returns the single kdtree-leaf region
+     * deterministically (sample1D ignored).
+     *
+     * This setter exists primarily for device-snapshot parity testing:
+     * the GPU snapshot path does not ship the KNN search tree and
+     * cannot do KNN lookup, so toggling this off on the live Field is
+     * the simplest way to force CPU rendering into the same query
+     * regime the GPU is in.
+     */
+    void SetSpatialStructureArgKnnLookup(const bool knnLookup);
+
+    /**
      * @brief Enables / disables the Adaptive-Split-and-Merge driver for
      * the (PA)VMM directional distribution. Default ON.
      *
@@ -84,6 +102,10 @@ OPENPGL_INLINE void FieldConfig::SetDebugArgFitRegions(const bool fitRegions){
 
 OPENPGL_INLINE void FieldConfig::SetSpatialStructureArgMaxDepth(const size_t maxDepth){
     reinterpret_cast<PGLKDTreeArguments *>(m_args.spatialSturctureArguments)->maxDepth = maxDepth;
+}
+
+OPENPGL_INLINE void FieldConfig::SetSpatialStructureArgKnnLookup(const bool knnLookup){
+    reinterpret_cast<PGLKDTreeArguments *>(m_args.spatialSturctureArguments)->knnLookup = knnLookup;
 }
 
 OPENPGL_INLINE void FieldConfig::SetUseSplitAndMerge(const bool useSplitAndMerge){
